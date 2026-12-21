@@ -272,22 +272,31 @@ def hssrv_options_get(logger, config_dic):
     #    settings.cipherNames = [item for cipher in cipherlist
     #                            for item in cipher.split(',')]
 
+    strict_mtls = False
     option_dic = {}
     if 'Daemon' in config_dic:
+        strict_mtls = bool(config_dic['Daemon'].get('strict_mtls', False))
+        if strict_mtls:
+            hs_settings.ticketKeys = []
+            hs_settings.ticket_count = 0
+            hs_settings.pskConfigs = []
+            hs_settings.psk_modes = []
         if 'cert_file' in config_dic['Daemon'] and 'key_file' in config_dic['Daemon']:
             option_dic['certChain'] = config_dic['Daemon']['cert_file']
             option_dic['privateKey'] = config_dic['Daemon']['key_file']
-            option_dic['sessionCache'] = SessionCache()
+            option_dic['sessionCache'] = None if strict_mtls else SessionCache()
             option_dic['alpn'] = [bytearray(b'http/1.1')]
             option_dic['settings'] = hs_settings
             option_dic['reqCert'] = True
             option_dic['sni'] = None
+            if strict_mtls and config_dic['Daemon'].get('mtls_checker'):
+                option_dic['checker'] = config_dic['Daemon']['mtls_checker']
         else:
             logger.error('Helper.hssrv_options_get(): incomplete Daemon configuration in config file')
     else:
         logger.error('Helper.hssrv_options_get(): Daemon specified but not configured in config file')
 
-    if 'SRP' in config_dic:
+    if 'SRP' in config_dic and not strict_mtls:
         if 'userdb' in config_dic['SRP']:
             try:
                 srp_db = VerifierDB(config_dic['SRP']['userdb'])

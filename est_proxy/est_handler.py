@@ -7,6 +7,7 @@ import importlib
 from http.server import BaseHTTPRequestHandler
 # pylint: disable=E0401
 from est_proxy.helper import config_load, ca_handler_get, logger_setup # ,b64_encode, cert_san_get, cert_extensions_get, cert_eku_get
+from est_proxy.mtls import verify_client_cert_chain, validate_csr_and_identity
 from est_proxy.version import __version__
 
 class ESTSrvHandler(BaseHTTPRequestHandler):
@@ -17,6 +18,9 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
     logger = None
     openssl_bin = None
     connection = None
+    strict_mtls = False
+    birth_trust = None
+    operational_trust = None
     protocol_version = "HTTP/1.1"
     server_version = 'est_proxy'
     sys_version = __version__
@@ -41,6 +45,13 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
         except BaseException as err_:
             self.logger.error('ESTSrvHandler.__init__ store connection settings failed: {0}'.format(err_))
         try:
+            server = args[2]
+            self.strict_mtls = getattr(server, 'strict_mtls', False)
+            self.birth_trust = getattr(server, 'birth_trust', None)
+            self.operational_trust = getattr(server, 'operational_trust', None)
+        except BaseException:
+            pass
+        try:
             super().__init__(*args, **kwargs)
         except BaseException as err_:
             self.logger.error('ESTSrvHandler.__init__ superclass init failed: {0}'.format(err_))
@@ -60,17 +71,49 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
         self.logger.debug('ESTSrvHandler._cacerts_get() ended with: {0}'.format(bool(ca_pkcs7)))
         return ca_pkcs7
 
-    def _auth_check(self):
-        """ split ca_certs """
+    def _auth_check(self, required_role=None):
+        """ authenticate client connection """
         self.logger.debug('ESTSrvHandler._auth_check()')
         authenticated = False
-        if self.connection.session.clientCertChain or self.connection.session.srpUsername:
-            if self.connection.session.clientCertChain:
-                self.logger.info('Client X.509 SHA1 fingerprint: {0}'.format(self.connection.session.clientCertChain.getFingerprint()))
+        session = getattr(self.connection, 'session', None)
+        if self.strict_mtls:
+            if not session:
+                self.logger.warning('Strict mTLS authorization failed: missing TLS session.')
+            elif getattr(session, 'srpUsername', None):
+                self.logger.warning('Strict mTLS authorization failed: SRP authentication is not permitted.')
+            elif not getattr(session, 'clientCertChain', None):
+                self.logger.warning('Strict mTLS authorization failed: missing client certificate.')
+            else:
+                if required_role == 'birth':
+                    trust_bundle = self.birth_trust
+                elif required_role == 'operational':
+                    trust_bundle = self.operational_trust
+                else:
+                    trust_bundle = None
+
+                if trust_bundle is None:
+                    self.logger.warning('Strict mTLS authorization failed: no trust bundle for role %s.', required_role)
+                else:
+                    ok, reason = verify_client_cert_chain(
+                        session.clientCertChain, trust_bundle, logger=self.logger
+                    )
+                    if ok:
+                        self.logger.info('Client X.509 SHA1 fingerprint: {0}'.format(session.clientCertChain.getFingerprint()))
+                        authenticated = True
+                    else:
+                        self.logger.warning(
+                            'Strict mTLS endpoint authorization failed (path=%s, required_role=%s): %s',
+                            self.path,
+                            required_role,
+                            reason,
+                        )
+        elif session and (session.clientCertChain or session.srpUsername):
+            if session.clientCertChain:
+                self.logger.info('Client X.509 SHA1 fingerprint: {0}'.format(session.clientCertChain.getFingerprint()))
                 # cert_bin = b64_encode(self.logger, self.connection.session.clientCertChain.__dict__['x509List'][0].writeBytes())
                 # serial = cert_eku_get(self.logger, cert_bin)
             else:
-                self.logger.info('Client SRP username: {0}'.format(self.connection.session.srpUsername))
+                self.logger.info('Client SRP username: {0}'.format(session.srpUsername))
             authenticated = True
         self.logger.debug('ESTSrvHandler._auth_check() ended with: {0}'.format(authenticated))
         return authenticated
@@ -250,16 +293,21 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
         encoding = None
 
         if self.path == '/.well-known/est/cacerts':
-            code = 200
-            ca_certs = self._cacerts_get()
-            if ca_certs:
-                code = 200
-                content_type = 'application/pkcs7-mime'
-                content = ca_certs
-                encoding = 'base64'
-            else:
-                code = 500
+            if self.strict_mtls and not self._auth_check(required_role='operational'):
+                code = 401
                 content_type = 'text/html'
+                content = 'The server was unable to authorize the request.\n'
+            else:
+                code = 200
+                ca_certs = self._cacerts_get()
+                if ca_certs:
+                    code = 200
+                    content_type = 'application/pkcs7-mime'
+                    content = ca_certs
+                    encoding = 'base64'
+                else:
+                    code = 500
+                    content_type = 'text/html'
         else:
             code = 400
             content_type = 'text/html'
@@ -281,10 +329,29 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
         code = 400
 
         # check if connection is poperly authenticated
-        connection_authenticated = self._auth_check()
+        if self.strict_mtls:
+            if self.path == '/.well-known/est/simpleenroll':
+                required_role = 'birth'
+            elif self.path == '/.well-known/est/simplereenroll':
+                required_role = 'operational'
+            else:
+                required_role = None
+            connection_authenticated = self._auth_check(required_role=required_role)
+        else:
+            connection_authenticated = self._auth_check()
 
         if connection_authenticated:
             if data and (self.path == '/.well-known/est/simpleenroll' or self.path == '/.well-known/est/simplereenroll'):
+                if self.strict_mtls:
+                    csr_ok, csr_err = validate_csr_and_identity(
+                        data, self.connection.session.clientCertChain, logger=self.logger
+                    )
+                    if not csr_ok:
+                        code = 400
+                        content = 'CSR validation failed: {0}\n'.format(csr_err)
+                        content_length = len(str(content))
+                        content = content.encode('utf8')
+                        return (code, content_type, content_length, encoding, content)
                 # enroll certificate
                 (error, cert) = self._cert_enroll(data)
                 if not error:
