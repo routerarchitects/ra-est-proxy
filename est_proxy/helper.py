@@ -65,7 +65,11 @@ def build_pem_file(logger, existing, certificate, wrap, csr=False):
 def ca_handler_get(logger, ca_handler_name):
     """ turn handler-filename into a python path """
     logger.debug('ca_handler_get({0})'.format(ca_handler_name))
-    ca_handler_name = ca_handler_name.rstrip('.py')
+    ca_handler_name = ca_handler_name.strip()
+    while ca_handler_name.startswith('./') or ca_handler_name.startswith('.\\'):
+        ca_handler_name = ca_handler_name[2:]
+    if ca_handler_name.endswith('.py'):
+        ca_handler_name = ca_handler_name[:-3]
     ca_handler_name = ca_handler_name.replace('/', '.')
     ca_handler_name = ca_handler_name.replace('\\', '.')
     logger.debug('ca_handler_get() ended with: {0}'.format(ca_handler_name))
@@ -149,7 +153,7 @@ def config_load(logger=None, mfilter=None, cfg_file=os.path.dirname(__file__)+'/
     config = configparser.RawConfigParser()
     config.optionxform = str
     try:
-        config.read(cfg_file)
+        config.read(cfg_file, encoding='utf-8')
     except BaseException:
         config = {}
 
@@ -201,7 +205,7 @@ def convert_byte_to_string(value):
 def convert_string_to_byte(value):
     """ convert a variable to byte if needed """
     if hasattr(value, 'encode'):
-        result = value.encode()
+        result = value.encode('utf-8')
     else:
         result = value
     return result
@@ -272,10 +276,10 @@ def hssrv_options_get(logger, config_dic):
     #    settings.cipherNames = [item for cipher in cipherlist
     #                            for item in cipher.split(',')]
 
-    strict_mtls = False
+    strict_mtls = True
     option_dic = {}
     if 'Daemon' in config_dic:
-        strict_mtls = bool(config_dic['Daemon'].get('strict_mtls', False))
+        strict_mtls = bool(config_dic['Daemon'].get('strict_mtls', True))
         if strict_mtls:
             hs_settings.ticketKeys = []
             hs_settings.ticket_count = 0

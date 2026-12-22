@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """ HTTPServer based secure server """
+import importlib
 import socket
 import struct
 from socketserver import ThreadingMixIn
@@ -7,8 +8,11 @@ from http.server import HTTPServer
 from tlslite.api import TLSSocketServerMixIn, parsePEMKey, X509CertChain, TLSLocalAlert, TLSRemoteAlert, TLSError, AlertDescription
 # from tlslite.utils.compat import b2a_hex, a2b_hex
 # pylint: disable=E0401
-from est_proxy.helper import config_load, logger_setup, hssrv_options_get, connection_log, uts_now
-from est_proxy.mtls import TrustBundle, StrictMTLSChecker
+from est_proxy.helper import config_load, logger_setup, hssrv_options_get, connection_log, uts_now, ca_handler_get
+from est_proxy.mtls import TrustBundle, StrictMTLSChecker, validate_operational_signing_ca
+
+DEFAULT_BIRTH_TRUST_FILE = '/usr/local/est_proxy/data/certs/birth-trust.pem'
+DEFAULT_OPERATIONAL_TRUST_FILE = '/usr/local/est_proxy/data/certs/operational-trust.pem'
 
 class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
     """ Secure server """
@@ -16,10 +20,11 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
     debug = False
     cfg_file = None
     config_dic = {}
-    strict_mtls = False
+    strict_mtls = True
     birth_trust = None
     operational_trust = None
     mtls_checker = None
+    cahandler = None
 
     def __init__(self, *args, **kwargs):
         # get cfg_file name and load config
@@ -41,10 +46,11 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
             self.config_dic['connection_log'] = False
 
         self.logger = logger_setup(self.debug, cfg_file=self.cfg_file)
-        self.strict_mtls = False
+        self.strict_mtls = True
         self.birth_trust = None
         self.operational_trust = None
         self.mtls_checker = None
+        self.cahandler = None
 
         if 'Daemon' in config_dic:
             self.config_dic['Daemon'] = {}
@@ -74,12 +80,14 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
 
             if 'strict_mtls' in config_dic['Daemon']:
                 self.strict_mtls = config_dic.getboolean('Daemon', 'strict_mtls')
+            else:
+                self.strict_mtls = True
 
             self.config_dic['Daemon']['strict_mtls'] = self.strict_mtls
 
             if self.strict_mtls:
-                birth_trust_file = config_dic.get('Daemon', 'birth_trust_file', fallback=None)
-                operational_trust_file = config_dic.get('Daemon', 'operational_trust_file', fallback=None)
+                birth_trust_file = config_dic.get('Daemon', 'birth_trust_file', fallback=DEFAULT_BIRTH_TRUST_FILE)
+                operational_trust_file = config_dic.get('Daemon', 'operational_trust_file', fallback=DEFAULT_OPERATIONAL_TRUST_FILE)
                 birth_crl_file = config_dic.get('Daemon', 'birth_crl_file', fallback=None)
                 operational_crl_file = config_dic.get('Daemon', 'operational_crl_file', fallback=None)
 
@@ -93,6 +101,46 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
                     raise ValueError(
                         "Ambiguous trust configuration: birth_trust_file and operational_trust_file share an authorized Issuing CA."
                     )
+                if 'CAhandler' not in config_dic:
+                    raise ValueError(
+                        "Strict mTLS requires [CAhandler] configuration with an OpenSSL CA handler."
+                    )
+
+                handler_file = config_dic.get('CAhandler', 'handler_file', fallback='').strip()
+                if not handler_file:
+                    raise ValueError(
+                        "Strict mTLS requires [CAhandler] handler_file to be explicitly configured."
+                    )
+
+                normalized_handler = ca_handler_get(self.logger, handler_file)
+                if normalized_handler != 'examples.ca_handler.openssl_ca_handler':
+                    raise ValueError(
+                        "Strict mTLS cannot validate the active operational signing CA for configured CAhandler '{0}'.".format(
+                            handler_file
+                        )
+                    )
+
+                try:
+                    ca_handler_module = importlib.import_module(normalized_handler)
+                    self.cahandler = ca_handler_module.CAhandler
+                except Exception as err:
+                    raise ValueError(
+                        "Strict mTLS failed to import configured CAhandler '{0}': {1}".format(
+                            normalized_handler, err
+                        )
+                    ) from err
+
+                signing_ca_path = config_dic.get('CAhandler', 'issuing_ca_cert', fallback=None)
+                signing_key_path = config_dic.get('CAhandler', 'issuing_ca_key', fallback=None)
+                signing_key_passphrase = config_dic.get('CAhandler', 'issuing_ca_key_passphrase', fallback=None)
+                validate_operational_signing_ca(
+                    signing_ca_path,
+                    self.operational_trust,
+                    birth_trust=self.birth_trust,
+                    signing_key_path=signing_key_path,
+                    signing_key_passphrase=signing_key_passphrase,
+                    logger=self.logger,
+                )
                 self.mtls_checker = StrictMTLSChecker(
                     self.birth_trust, self.operational_trust, logger=self.logger
                 )

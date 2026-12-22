@@ -18,7 +18,7 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
     logger = None
     openssl_bin = None
     connection = None
-    strict_mtls = False
+    strict_mtls = True
     birth_trust = None
     operational_trust = None
     protocol_version = "HTTP/1.1"
@@ -37,8 +37,6 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
             self.logger = args[2].__dict__['logger']
         except BaseException:
             self.logger = logger_setup(self.debug, cfg_file=self.cfg_file)
-        if not self.openssl_bin:
-            self._config_load()
         try:
             # store connection settings
             self.connection = args[0]
@@ -46,11 +44,17 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
             self.logger.error('ESTSrvHandler.__init__ store connection settings failed: {0}'.format(err_))
         try:
             server = args[2]
-            self.strict_mtls = getattr(server, 'strict_mtls', False)
+            if hasattr(server, 'strict_mtls'):
+                self.strict_mtls = bool(server.strict_mtls)
             self.birth_trust = getattr(server, 'birth_trust', None)
             self.operational_trust = getattr(server, 'operational_trust', None)
+            server_cahandler = getattr(server, 'cahandler', None)
+            if self.strict_mtls and server_cahandler is not None:
+                self.cahandler = server_cahandler
         except BaseException:
             pass
+        if not self.openssl_bin or not self.cahandler:
+            self._config_load()
         try:
             super().__init__(*args, **kwargs)
         except BaseException as err_:
@@ -177,7 +181,15 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
         else:
             self.openssl_bin = 'openssl'
 
-        if 'CAhandler' in config_dic and 'handler_file' in config_dic['CAhandler']:
+        if self.strict_mtls:
+            if self.cahandler is None:
+                if 'CAhandler' not in config_dic or 'handler_file' not in config_dic['CAhandler']:
+                    self.logger.error('ESTSrvHandler._config_load(): CAhandler configuration missing in strict mTLS mode')
+                    raise ValueError('Strict mTLS requires [CAhandler] handler_file configuration.')
+                handler_module_name = ca_handler_get(self.logger, config_dic['CAhandler']['handler_file'])
+                ca_handler_module = importlib.import_module(handler_module_name)
+                self.cahandler = ca_handler_module.CAhandler
+        elif 'CAhandler' in config_dic and 'handler_file' in config_dic['CAhandler']:
             try:
                 ca_handler_module = importlib.import_module(ca_handler_get(self.logger, config_dic['CAhandler']['handler_file']))
             except BaseException as err_:
@@ -187,6 +199,8 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
                 except BaseException:
                     self.logger.error('ESTSrvHandler._config_load():  Loading default handler failed.')
                     ca_handler_module = None
+            if ca_handler_module:
+                self.cahandler = ca_handler_module.CAhandler
         else:
             if 'CAhandler' in config_dic:
                 try:
@@ -197,12 +211,10 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
             else:
                 self.logger.error('ESTSrvHandler._config_load(): CAhandler configuration missing in config file')
                 ca_handler_module = None
+            if ca_handler_module:
+                self.cahandler = ca_handler_module.CAhandler
 
-        if ca_handler_module:
-            # store handler in variable
-            self.cahandler = ca_handler_module.CAhandler
-
-        self.logger.debug('ca_handler: {0}'.format(ca_handler_module))
+        self.logger.debug('ca_handler: {0}'.format(self.cahandler))
         self.logger.debug('ESTSrvHandler._config_load() ended')
 
     def _pkcs7_clean(self, pkcs7_struc):

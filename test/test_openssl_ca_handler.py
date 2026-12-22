@@ -969,8 +969,8 @@ class TestACMEHandler(unittest.TestCase):
         mock_csrload.return_value = Mock()
         mock_csrload.return_value.get_subject = Mock(return_value=dn_obj)
         extension = Mock()
-        extension.get_short_name(return_value='short_name')
-        mock_csrload.return_value.get_extensions = Mock(return_value=[extension, extension])
+        extension.get_short_name = Mock(return_value='subjectAltName')
+        mock_csrload.return_value.get_extensions = Mock(return_value=[extension])
         mock_x509 = Mock()
         mock_dmp.return_value = 'dump'
         with self.assertLogs('test_est', level='INFO') as lcm:
@@ -998,8 +998,8 @@ class TestACMEHandler(unittest.TestCase):
         mock_csrload.return_value = Mock()
         mock_csrload.return_value.get_subject = Mock(return_value=dn_obj)
         extension = Mock()
-        extension.get_short_name(return_value='short_name')
-        mock_csrload.return_value.get_extensions = Mock(return_value=[extension, extension])
+        extension.get_short_name = Mock(return_value='subjectAltName')
+        mock_csrload.return_value.get_extensions = Mock(return_value=[extension])
         mock_x509 = Mock()
         mock_dmp.return_value = 'dump'
         mock_store.return_value = True
@@ -1028,8 +1028,8 @@ class TestACMEHandler(unittest.TestCase):
         mock_csrload.return_value = Mock()
         mock_csrload.return_value.get_subject = Mock(return_value=dn_obj)
         extension = Mock()
-        extension.get_short_name(return_value='short_name')
-        mock_csrload.return_value.get_extensions = Mock(return_value=[extension, extension])
+        extension.get_short_name = Mock(return_value='subjectAltName')
+        mock_csrload.return_value.get_extensions = Mock(return_value=[extension])
         mock_x509 = Mock()
         mock_dmp.return_value = 'dump'
         mock_store.return_value = True
@@ -1062,7 +1062,9 @@ class TestACMEHandler(unittest.TestCase):
         mock_x509 = Mock()
         mock_dmp.return_value = 'dump'
         mock_store.return_value = True
-        self.assertEqual((None, 'dump', None), self.cahandler.enroll('csr'))
+        err, cert_out, _ = self.cahandler.enroll('csr')
+        self.assertIn('Unauthorized CSR extension: keyUsage', err)
+        self.assertIsNone(cert_out)
 
 if __name__ == '__main__':
 

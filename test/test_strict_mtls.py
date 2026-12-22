@@ -340,7 +340,7 @@ class StrictMTLSTestCases(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmpdir.cleanup()
 
-    def _write_cfg(self, strict_mtls="true", birth_trust=None, op_trust=None, birth_crl=None, srp_db=None, with_openssl_ca=False):
+    def _write_cfg(self, strict_mtls="true", birth_trust=None, op_trust=None, birth_crl=None, srp_db=None, with_openssl_ca=False, include_cahandler=True):
         cfg_path = os.path.join(self.tmpdir.name, "test_{0}.cfg".format(next(tempfile._get_candidate_names())))
         lines = [
             "[DEFAULT]",
@@ -362,7 +362,7 @@ class StrictMTLSTestCases(unittest.TestCase):
             lines.append("birth_crl_file = {0}".format(birth_crl))
         if srp_db is not None:
             lines.extend(["[SRP]", "userdb = {0}".format(srp_db)])
-        if with_openssl_ca:
+        if with_openssl_ca or (include_cahandler and str(strict_mtls).lower() != "false" and birth_trust is not None and op_trust is not None):
             lines.extend([
                 "[CAhandler]",
                 "handler_file = examples.ca_handler.openssl_ca_handler",
@@ -829,6 +829,565 @@ class StrictMTLSTestCases(unittest.TestCase):
         tb = TrustBundle.from_pem_file(self.op_trust_path)
         self.assertEqual(len(tb.roots), 2)
         self.assertEqual(len(tb.intermediates), 2)
+
+    # --- PR Review Finding 1: Default strict mTLS policy ---
+
+    def test_10_default_strict_mtls_policy(self):
+        # 1. strict_mtls absent with valid trust bundles -> strict mode enabled
+        cfg_absent = self._write_cfg(None, self.birth_trust_path, self.op_trust_path)
+        srv, _ = self._start_server(cfg_absent)
+        try:
+            self.assertTrue(srv.strict_mtls)
+            csr = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+            # Untrusted cert rejected when flag absent
+            with self.assertRaises((ssl.SSLError, ConnectionResetError, BrokenPipeError, EOFError, IndexError)):
+                self._https_request(srv.server_address[1], "POST", "/.well-known/est/simpleenroll", self.self_signed_leaf, self.dev_key_path, csr)
+            # Trusted birth cert accepted
+            code, _ = self._https_request(srv.server_address[1], "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr)
+            self.assertEqual(code, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. strict_mtls absent without trust bundles -> startup failure (default paths missing)
+        cfg_no_bundles = self._write_cfg(None)
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), _StubESTHandler, cfg_file=cfg_no_bundles)
+
+        # 3. Invalid strict_mtls boolean -> startup failure
+        cfg_bad_bool = self._write_cfg("maybe", self.birth_trust_path, self.op_trust_path)
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), _StubESTHandler, cfg_file=cfg_bad_bool)
+
+    # --- PR Review Finding 2: CSR extension restrictions ---
+
+    def test_11_csr_extension_restrictions_and_ca_profile(self):
+        from examples.ca_handler.openssl_ca_handler import CAhandler
+        import logging
+
+        now = datetime.datetime.utcnow()
+        past = now - datetime.timedelta(days=10)
+        future = now + datetime.timedelta(days=365)
+
+        def _make_custom_csr_b64(cn, key, extensions):
+            builder = x509.CertificateSigningRequestBuilder().subject_name(_name(cn))
+            for ext_val, crit in extensions:
+                builder = builder.add_extension(ext_val, critical=crit)
+            csr = builder.sign(key, hashes.SHA256())
+            return base64.b64encode(csr.public_bytes(serialization.Encoding.DER)).decode("ascii")
+
+        # 1. Strict mTLS + OpenSSL CA handler: check issued cert extensions & reject unauthorized CSR extensions
+        cfg = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, with_openssl_ca=True)
+        srv, _ = self._start_server(cfg, handler_cls=ESTSrvHandler)
+        try:
+            port = srv.server_address[1]
+            # Standard AX-835 CSR without extensions -> 200 & CA:FALSE & CA-controlled extensions
+            ax835_csr = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+            code_ok, body_ok = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, ax835_csr)
+            self.assertEqual(code_ok, 200)
+            issued = _p7_b64_to_certs(body_ok)[0]
+            bc = issued.extensions.get_extension_for_oid(x509.oid.ExtensionOID.BASIC_CONSTRAINTS).value
+            self.assertFalse(bc.ca)
+            eku = issued.extensions.get_extension_for_oid(x509.oid.ExtensionOID.EXTENDED_KEY_USAGE).value
+            self.assertIn(ExtendedKeyUsageOID.CLIENT_AUTH, eku)
+            ku = issued.extensions.get_extension_for_oid(x509.oid.ExtensionOID.KEY_USAGE).value
+            self.assertTrue(ku.digital_signature)
+            self.assertFalse(ku.key_cert_sign)
+
+            # Reject CSR requesting CA:TRUE, keyCertSign, unauthorized EKU, unsupported ext, or unauthorized SAN
+            bad_csrs = [
+                _make_custom_csr_b64("AP-SERIAL-001", self.dev_rekey, [(x509.BasicConstraints(ca=True, path_length=None), True)]),
+                _make_custom_csr_b64("AP-SERIAL-001", self.dev_rekey, [(self.ca_ku, True)]),
+                _make_custom_csr_b64("AP-SERIAL-001", self.dev_rekey, [(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CODE_SIGNING]), False)]),
+                _make_custom_csr_b64("AP-SERIAL-001", self.dev_rekey, [(x509.SubjectKeyIdentifier.from_public_key(self.dev_rekey.public_key()), False)]),
+                _make_custom_csr_b64("AP-SERIAL-001", self.dev_rekey, [(x509.SubjectAlternativeName([x509.DNSName("rogue.example.com")]), False)]),
+            ]
+            before_files = set(os.listdir(self.cert_save_dir))
+            for bad_csr in bad_csrs:
+                code_bad, _ = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, bad_csr)
+                self.assertEqual(code_bad, 400)
+            after_files = set(os.listdir(self.cert_save_dir))
+            self.assertEqual(before_files, after_files)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2. Legacy mode (strict_mtls = false) directly on OpenSSL CAhandler: still rejects unauthorized CSR extensions and allows authorized SAN
+        legacy_cfg = self._write_cfg("false", with_openssl_ca=True)
+        with CAhandler(legacy_cfg, logging.getLogger("test_est")) as handler:
+            before_files = set(os.listdir(self.cert_save_dir))
+            err_ca, cert_ca, _ = handler.enroll(_make_custom_csr_b64("AP-SERIAL-001", self.dev_rekey, [(x509.BasicConstraints(ca=True, path_length=None), True)]))
+            self.assertIsNotNone(err_ca)
+            self.assertIn("Unauthorized CSR extension", err_ca)
+            self.assertIsNone(cert_ca)
+
+            err_ku, cert_ku, _ = handler.enroll(_make_custom_csr_b64("AP-SERIAL-001", self.dev_rekey, [(self.ca_ku, True)]))
+            self.assertIsNotNone(err_ku)
+            self.assertIsNone(cert_ku)
+            self.assertEqual(before_files, set(os.listdir(self.cert_save_dir)))
+
+            # Authorized SAN in CSR is preserved
+            san_csr = _make_custom_csr_b64("AP-SERIAL-001", self.dev_rekey, [(x509.SubjectAlternativeName([x509.DNSName("ap1.example.com")]), False)])
+            err_ok, cert_ok, _ = handler.enroll(san_csr)
+            self.assertIsNone(err_ok)
+            parsed = x509.load_pem_x509_certificate(cert_ok.encode("utf-8"))
+            san_ext = parsed.extensions.get_extension_for_oid(x509.oid.ExtensionOID.SUBJECT_ALTERNATIVE_NAME).value
+            self.assertEqual([x509.DNSName("ap1.example.com")], list(san_ext))
+
+    # --- PR Review Finding 3: Operational signing CA validation at startup ---
+
+    def test_12_operational_signing_ca_startup_validation(self):
+        from est_proxy.mtls import validate_operational_signing_ca
+
+        op_tb = TrustBundle.from_pem_file(self.op_trust_path)
+        birth_tb = TrustBundle.from_pem_file(self.birth_trust_path)
+
+        # 1. Authorized Operational Issuing CA under X.509v1 Root CA -> succeeds
+        validate_operational_signing_ca(self.op_int1_cert_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+
+        # 2. Second approved Operational Issuing CA (migration) -> succeeds
+        op_int2_path = os.path.join(self.tmpdir.name, "op-int2.crt.pem")
+        op_int2_key_path = os.path.join(self.tmpdir.name, "op-int2.key.pem")
+        with open(op_int2_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(self.op_int2))
+        with open(op_int2_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(self.op_int2_key))
+        validate_operational_signing_ca(op_int2_path, op_tb, birth_trust=birth_tb, signing_key_path=op_int2_key_path)
+
+        # 3. Direct Root CA as operational signer -> rejected
+        with self.assertRaises(ValueError):
+            validate_operational_signing_ca(self.op_v1_root_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+
+        # 4. Birth Issuing CA as operational signer -> rejected
+        birth_int1_path = os.path.join(self.tmpdir.name, "birth-int1.crt.pem")
+        with open(birth_int1_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(self.birth_int1))
+        with self.assertRaises(ValueError):
+            validate_operational_signing_ca(birth_int1_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+
+        # 5. Unauthorized intermediate under trusted Root CA -> rejected
+        unauth_op_int = _sign_cert("Unauth Op Int", _gen_key(), self.op_v1_root.subject, self.op_v1_root_key, datetime.datetime.utcnow() - datetime.timedelta(days=1), datetime.datetime.utcnow() + datetime.timedelta(days=30), is_ca=True, key_usage=self.ca_ku)
+        unauth_op_int_path = os.path.join(self.tmpdir.name, "unauth-op-int.crt.pem")
+        with open(unauth_op_int_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(unauth_op_int))
+        with self.assertRaises(ValueError):
+            validate_operational_signing_ca(unauth_op_int_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+
+        # 6. Expired signing CA -> rejected
+        exp_op_int = _sign_cert("Expired Op Int", _gen_key(), self.op_v1_root.subject, self.op_v1_root_key, datetime.datetime.utcnow() - datetime.timedelta(days=20), datetime.datetime.utcnow() - datetime.timedelta(days=1), is_ca=True, key_usage=self.ca_ku)
+        exp_op_int_path = os.path.join(self.tmpdir.name, "exp-op-int.crt.pem")
+        with open(exp_op_int_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(exp_op_int))
+        with self.assertRaises(ValueError):
+            validate_operational_signing_ca(exp_op_int_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+
+        # 7. Missing signing CA -> SecureServer startup fails
+        bad_ca_cfg = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(bad_ca_cfg, "a", encoding="utf-8") as f:
+            f.write("[CAhandler]\nhandler_file = examples.ca_handler.openssl_ca_handler\nissuing_ca_cert = /nonexistent/ca.pem\nissuing_ca_key = {0}\n".format(self.op_int1_key_path))
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=bad_ca_cfg)
+
+    def test_13_cahandler_enforcement_and_signing_key_validation(self):
+        # 1. Missing [CAhandler] in strict mode -> rejected at startup
+        cfg_missing_ca = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_missing_ca)
+
+        # 2. Unsupported CA handler -> rejected at startup
+        cfg_unsup = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_unsup, "a", encoding="utf-8") as f:
+            f.write("[CAhandler]\nhandler_file = examples/ca_handler/certifier_ca_handler.py\n")
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_unsup)
+
+        # 3. Presence of issuing_ca_cert + issuing_ca_key with unsupported handler cannot bypass validation
+        cfg_bypass = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_bypass, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples/ca_handler/certifier_ca_handler.py\n"
+                "issuing_ca_cert = {0}\n"
+                "issuing_ca_key = {1}\n".format(self.op_int1_cert_path, self.op_int1_key_path)
+            )
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_bypass)
+
+        # 4. File-path format for OpenSSL CA handler -> accepted
+        cfg_filepath = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_filepath, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples/ca_handler/openssl_ca_handler.py\n"
+                "issuing_ca_cert = {0}\n"
+                "issuing_ca_key = {1}\n".format(self.op_int1_cert_path, self.op_int1_key_path)
+            )
+        srv_fp = SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_filepath)
+        srv_fp.server_close()
+
+        # 5. Missing / malformed operational signing key -> rejected
+        cfg_missing_key = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_missing_key, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_cert = {0}\n"
+                "issuing_ca_key = /nonexistent/key.pem\n".format(self.op_int1_cert_path)
+            )
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_missing_key)
+
+        malformed_key_path = os.path.join(self.tmpdir.name, "malformed_op.key.pem")
+        with open(malformed_key_path, "w", encoding="utf-8") as f:
+            f.write("not a pem key")
+        cfg_malformed_key = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_malformed_key, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_cert = {0}\n"
+                "issuing_ca_key = {1}\n".format(self.op_int1_cert_path, malformed_key_path)
+            )
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_malformed_key)
+
+        # 6. Mismatched operational signing key -> rejected
+        cfg_mismatch_key = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_mismatch_key, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_cert = {0}\n"
+                "issuing_ca_key = {1}\n".format(self.op_int1_cert_path, self.dev_key_path)
+            )
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_mismatch_key)
+
+        # 7. Encrypted signing key with correct passphrase -> accepted; wrong passphrase -> rejected without leaking passphrase
+        enc_pass = "s3cr3t-passphrase"
+        enc_key_path = os.path.join(self.tmpdir.name, "op_int1_enc.key.pem")
+        enc_pem = self.op_int1_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(enc_pass.encode("utf-8")),
+        )
+        with open(enc_key_path, "wb") as f:
+            f.write(enc_pem)
+
+        cfg_enc_ok = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_enc_ok, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_cert = {0}\n"
+                "issuing_ca_key = {1}\n"
+                "issuing_ca_key_passphrase = {2}\n".format(self.op_int1_cert_path, enc_key_path, enc_pass)
+            )
+        srv_enc = SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_enc_ok)
+        srv_enc.server_close()
+
+        wrong_pass = "wrong-passphrase-secret"
+        cfg_enc_bad = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_enc_bad, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_cert = {0}\n"
+                "issuing_ca_key = {1}\n"
+                "issuing_ca_key_passphrase = {2}\n".format(self.op_int1_cert_path, enc_key_path, wrong_pass)
+            )
+        with self.assertRaises(ValueError) as ctx_bad_pass:
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_enc_bad)
+        self.assertNotIn(wrong_pass, str(ctx_bad_pass.exception))
+
+    # --- Final Review Findings A & B: CA handler normalization, no strict fallback, UTF-8 passphrase E2E ---
+
+    def test_14_cahandler_normalization_no_fallback_and_utf8_passphrase_e2e(self):
+        from est_proxy.helper import ca_handler_get
+
+        # 1. Normalization consistency across module name, file path, and ./ file path
+        for raw_spec in [
+            "examples.ca_handler.openssl_ca_handler",
+            "examples/ca_handler/openssl_ca_handler.py",
+            "./examples/ca_handler/openssl_ca_handler.py",
+        ]:
+            self.assertEqual(
+                ca_handler_get(Mock(), raw_spec),
+                "examples.ca_handler.openssl_ca_handler",
+            )
+
+        # 2. Strict-mode startup rejects CA handler import failure
+        cfg_ok = self._write_cfg("true", self.birth_trust_path, self.op_trust_path)
+        with patch("est_proxy.secureserver.importlib.import_module", side_effect=ImportError("boom")):
+            with self.assertRaises(ValueError) as ctx_imp:
+                SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_ok)
+            self.assertIn("failed to import", str(ctx_imp.exception))
+
+        # 3. Strict mode ESTSrvHandler._config_load never falls back to est_proxy.ca_handler
+        handler_strict = ESTSrvHandler.__new__(ESTSrvHandler)
+        handler_strict.logger = Mock()
+        handler_strict.cfg_file = cfg_ok
+        handler_strict.strict_mtls = True
+        handler_strict.cahandler = None
+        with patch("est_proxy.est_handler.importlib.import_module", side_effect=ImportError("boom")):
+            with self.assertRaises(ImportError):
+                handler_strict._config_load()
+
+        # 4. Explicit legacy mode preserves fallback to est_proxy.ca_handler
+        cfg_legacy_fb = self._write_cfg("false")
+        with open(cfg_legacy_fb, "a", encoding="utf-8") as f:
+            f.write("[CAhandler]\nhandler_file = nonexistent.ca_handler\n")
+        handler_legacy = ESTSrvHandler.__new__(ESTSrvHandler)
+        handler_legacy.logger = Mock()
+        handler_legacy.cfg_file = cfg_legacy_fb
+        handler_legacy.strict_mtls = False
+        handler_legacy.cahandler = None
+        fallback_mod = Mock()
+        fallback_mod.CAhandler = "fallback_ca_handler"
+        with patch("est_proxy.est_handler.importlib.import_module", side_effect=[ImportError("missing"), fallback_mod]):
+            handler_legacy._config_load()
+        self.assertEqual(handler_legacy.cahandler, "fallback_ca_handler")
+
+        # 5. Actual certificate issuance with ./examples/ca_handler/openssl_ca_handler.py AND non-ASCII UTF-8 passphrase
+        utf8_pass = "pässwörd-🔐-utf8"
+        utf8_key_path = os.path.join(self.tmpdir.name, "op_int1_utf8.key.pem")
+        utf8_pem = self.op_int1_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(utf8_pass.encode("utf-8")),
+        )
+        with open(utf8_key_path, "wb") as f:
+            f.write(utf8_pem)
+
+        cfg_utf8 = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_utf8, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = ./examples/ca_handler/openssl_ca_handler.py\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "issuing_ca_key_passphrase = {3}\n"
+                "ca_cert_chain_list = [\"{4}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {5}\n"
+                "save_cert_as_hex = true\n".format(
+                    utf8_key_path,
+                    self.op_int1_cert_path,
+                    self.op_int1_crl_path,
+                    utf8_pass,
+                    self.op_v1_root_path,
+                    self.cert_save_dir,
+                )
+            )
+        srv, _ = self._start_server(cfg_utf8, handler_cls=ESTSrvHandler)
+        try:
+            port = srv.server_address[1]
+            csr = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+            code1, body1 = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr)
+            self.assertEqual(code1, 200)
+            issued_cert = _p7_b64_to_certs(body1)[0]
+            self.assertEqual(issued_cert.issuer, self.op_int1.subject)
+
+            csr2 = _make_csr_b64("AP-SERIAL-001", _gen_key())
+            code2, _ = self._https_request(port, "POST", "/.well-known/est/simplereenroll", issued_cert, self.rekey_path, csr2)
+            self.assertEqual(code2, 200)
+
+            code3, _ = self._https_request(port, "GET", "/.well-known/est/cacerts", issued_cert, self.rekey_path)
+            self.assertEqual(code3, 200)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # --- Final Finding 1: Duplicate SAN prevention and safe operational certificate profile ---
+
+    def test_15_openssl_ca_profile_dedup_and_safe_extensions(self):
+        from examples.ca_handler.openssl_ca_handler import CAhandler
+        import logging
+
+        def _write_openssl_conf(ext_lines):
+            p = os.path.join(self.tmpdir.name, "ext_{0}.cnf".format(next(tempfile._get_candidate_names())))
+            content = "[extensions]\n" + "\n".join(ext_lines) + "\n"
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(content)
+            return p
+
+        def _make_san_csr(cn, dns_name):
+            csr = (
+                x509.CertificateSigningRequestBuilder()
+                .subject_name(_name(cn))
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName(dns_name)]), critical=False)
+                .sign(self.dev_rekey, hashes.SHA256())
+            )
+            return base64.b64encode(csr.public_bytes(serialization.Encoding.DER)).decode("ascii")
+
+        legacy_cfg = self._write_cfg("false", with_openssl_ca=True)
+
+        # 1. Valid custom openssl_conf profile + identical SAN in CSR -> exactly 1 SAN, CA:FALSE, SKI, AKI, clientAuth, serverAuth
+        valid_conf = _write_openssl_conf([
+            "subjectKeyIdentifier = hash",
+            "authorityKeyIdentifier = keyid:always,issuer:always",
+            "basicConstraints = critical, CA:FALSE",
+            "keyUsage = critical, digitalSignature, keyEncipherment",
+            "extendedKeyUsage = clientAuth, serverAuth",
+            "subjectAltName = DNS:ap1.example.com",
+        ])
+        with CAhandler(legacy_cfg, logging.getLogger("test_est")) as h:
+            h.openssl_conf = valid_conf
+            err, cert_pem, _ = h.enroll(_make_san_csr("AP-SERIAL-001", "ap1.example.com"))
+            self.assertIsNone(err)
+            cert = x509.load_pem_x509_certificate(cert_pem.encode("utf-8"))
+            san_exts = [e for e in cert.extensions if e.oid == x509.oid.ExtensionOID.SUBJECT_ALTERNATIVE_NAME]
+            self.assertEqual(len(san_exts), 1)
+            self.assertEqual(list(san_exts[0].value), [x509.DNSName("ap1.example.com")])
+            self.assertFalse(cert.extensions.get_extension_for_oid(x509.oid.ExtensionOID.BASIC_CONSTRAINTS).value.ca)
+            self.assertIsNotNone(cert.extensions.get_extension_for_oid(x509.oid.ExtensionOID.SUBJECT_KEY_IDENTIFIER))
+            self.assertIsNotNone(cert.extensions.get_extension_for_oid(x509.oid.ExtensionOID.AUTHORITY_KEY_IDENTIFIER))
+            eku = cert.extensions.get_extension_for_oid(x509.oid.ExtensionOID.EXTENDED_KEY_USAGE).value
+            self.assertIn(ExtendedKeyUsageOID.CLIENT_AUTH, eku)
+            self.assertIn(ExtendedKeyUsageOID.SERVER_AUTH, eku)
+
+        # 2. Conflicting SAN between CSR and openssl_conf -> rejected, no cert persisted
+        before_files = set(os.listdir(self.cert_save_dir))
+        with CAhandler(legacy_cfg, logging.getLogger("test_est")) as h:
+            h.openssl_conf = valid_conf
+            err_conflict, cert_conflict, _ = h.enroll(_make_san_csr("AP-SERIAL-001", "other.example.com"))
+            self.assertIn("Conflicting subjectAltName", err_conflict)
+            self.assertIsNone(cert_conflict)
+        self.assertEqual(before_files, set(os.listdir(self.cert_save_dir)))
+
+        # 3. Unsafe signing profiles (CA:TRUE, keyCertSign, cRLSign, missing clientAuth EKU) -> rejected, no cert persisted
+        ax835_csr = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+        unsafe_profiles = [
+            [
+                "subjectKeyIdentifier = hash",
+                "authorityKeyIdentifier = keyid:always,issuer:always",
+                "basicConstraints = critical, CA:TRUE",
+                "keyUsage = critical, digitalSignature",
+                "extendedKeyUsage = clientAuth",
+            ],
+            [
+                "subjectKeyIdentifier = hash",
+                "authorityKeyIdentifier = keyid:always,issuer:always",
+                "basicConstraints = critical, CA:FALSE",
+                "keyUsage = critical, digitalSignature, keyCertSign",
+                "extendedKeyUsage = clientAuth",
+            ],
+            [
+                "subjectKeyIdentifier = hash",
+                "authorityKeyIdentifier = keyid:always,issuer:always",
+                "basicConstraints = critical, CA:FALSE",
+                "keyUsage = critical, digitalSignature, cRLSign",
+                "extendedKeyUsage = clientAuth",
+            ],
+            [
+                "subjectKeyIdentifier = hash",
+                "authorityKeyIdentifier = keyid:always,issuer:always",
+                "basicConstraints = critical, CA:FALSE",
+                "keyUsage = critical, digitalSignature",
+                "extendedKeyUsage = serverAuth",
+            ],
+        ]
+        for prof_lines in unsafe_profiles:
+            bad_conf = _write_openssl_conf(prof_lines)
+            with CAhandler(legacy_cfg, logging.getLogger("test_est")) as h:
+                h.openssl_conf = bad_conf
+                err_bad, cert_bad, _ = h.enroll(ax835_csr)
+                self.assertIn("Unsafe operational certificate profile", err_bad)
+                self.assertIsNone(cert_bad)
+        self.assertEqual(before_files, set(os.listdir(self.cert_save_dir)))
+
+    # --- Final SAN Authorization Edge Case: profile-only SAN in strict mode ---
+
+    def test_16_profile_only_san_rejected_in_strict_mode_and_e2e_https(self):
+        from examples.ca_handler.openssl_ca_handler import CAhandler
+        import logging
+
+        def _write_openssl_conf(ext_lines):
+            p = os.path.join(self.tmpdir.name, "san_edge_{0}.cnf".format(next(tempfile._get_candidate_names())))
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("[extensions]\n" + "\n".join(ext_lines) + "\n")
+            return p
+
+        profile_with_san = _write_openssl_conf([
+            "subjectKeyIdentifier = hash",
+            "authorityKeyIdentifier = keyid:always,issuer:always",
+            "basicConstraints = critical, CA:FALSE",
+            "keyUsage = critical, digitalSignature, keyEncipherment",
+            "extendedKeyUsage = clientAuth, serverAuth",
+            "subjectAltName = DNS:ap1.example.com",
+        ])
+        profile_without_san = _write_openssl_conf([
+            "subjectKeyIdentifier = hash",
+            "authorityKeyIdentifier = keyid:always,issuer:always",
+            "basicConstraints = critical, CA:FALSE",
+            "keyUsage = critical, digitalSignature, keyEncipherment",
+            "extendedKeyUsage = clientAuth, serverAuth",
+        ])
+
+        ax835_csr_no_san = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+
+        # 1. Explicit strict_mtls = true (direct CAhandler): CSR without SAN + profile with SAN -> rejected, no cert persisted
+        before_files = set(os.listdir(self.cert_save_dir))
+        strict_cfg = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, with_openssl_ca=True)
+        with CAhandler(strict_cfg, logging.getLogger("test_est")) as h:
+            h.openssl_conf = profile_with_san
+            err1, cert1, _ = h.enroll(ax835_csr_no_san)
+            self.assertIn("Unauthorized profile subjectAltName", err1)
+            self.assertIsNone(cert1)
+        self.assertEqual(before_files, set(os.listdir(self.cert_save_dir)))
+
+        # 2. strict_mtls omitted: CSR without SAN + profile with SAN -> rejected, no cert persisted
+        omitted_cfg = self._write_cfg(None, self.birth_trust_path, self.op_trust_path, with_openssl_ca=True)
+        with CAhandler(omitted_cfg, logging.getLogger("test_est")) as h:
+            h.openssl_conf = profile_with_san
+            err2, cert2, _ = h.enroll(ax835_csr_no_san)
+            self.assertIn("Unauthorized profile subjectAltName", err2)
+            self.assertIsNone(cert2)
+        self.assertEqual(before_files, set(os.listdir(self.cert_save_dir)))
+
+        # 3. Actual HTTPS EST enrollment in strict mode with profile-only SAN -> rejected (500), no cert persisted
+        https_san_cfg = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, with_openssl_ca=True)
+        with open(https_san_cfg, "a", encoding="utf-8") as f:
+            f.write("openssl_conf = {0}\n".format(profile_with_san))
+        srv_san, _ = self._start_server(https_san_cfg, handler_cls=ESTSrvHandler)
+        try:
+            code_rej, _ = self._https_request(
+                srv_san.server_address[1], "POST", "/.well-known/est/simpleenroll",
+                self.birth_leaf1, self.dev_key_path, ax835_csr_no_san,
+            )
+            self.assertEqual(code_rej, 500)
+            self.assertEqual(before_files, set(os.listdir(self.cert_save_dir)))
+        finally:
+            srv_san.shutdown()
+            srv_san.server_close()
+
+        # 4. Actual HTTPS EST enrollment in strict mode: normal AX-835 CSR without SAN + profile without SAN -> 200
+        https_nosan_cfg = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, with_openssl_ca=True)
+        with open(https_nosan_cfg, "a", encoding="utf-8") as f:
+            f.write("openssl_conf = {0}\n".format(profile_without_san))
+        srv_ok, _ = self._start_server(https_nosan_cfg, handler_cls=ESTSrvHandler)
+        try:
+            code_ok, body_ok = self._https_request(
+                srv_ok.server_address[1], "POST", "/.well-known/est/simpleenroll",
+                self.birth_leaf1, self.dev_key_path, ax835_csr_no_san,
+            )
+            self.assertEqual(code_ok, 200)
+            issued = _p7_b64_to_certs(body_ok)[0]
+            self.assertEqual(issued.subject, _name("AP-SERIAL-001"))
+        finally:
+            srv_ok.shutdown()
+            srv_ok.server_close()
+
+        # 5. Explicit legacy mode (strict_mtls = false): profile-only SAN still works
+        legacy_cfg = self._write_cfg("false", with_openssl_ca=True)
+        with CAhandler(legacy_cfg, logging.getLogger("test_est")) as h:
+            h.openssl_conf = profile_with_san
+            err_leg, cert_leg, _ = h.enroll(ax835_csr_no_san)
+            self.assertIsNone(err_leg)
+            parsed = x509.load_pem_x509_certificate(cert_leg.encode("utf-8"))
+            san_ext = parsed.extensions.get_extension_for_oid(x509.oid.ExtensionOID.SUBJECT_ALTERNATIVE_NAME).value
+            self.assertEqual(list(san_ext), [x509.DNSName("ap1.example.com")])
 
 
 if __name__ == "__main__":

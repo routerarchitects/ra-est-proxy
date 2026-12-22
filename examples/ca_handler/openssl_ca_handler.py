@@ -29,6 +29,7 @@ class CAhandler(object):
         self.save_cert_as_hex = False
         self.whitelist = []
         self.blacklist = []
+        self.strict_mtls = True
 
     def __enter__(self):
         """ Makes ACMEHandler a Context Manager """
@@ -39,6 +40,39 @@ class CAhandler(object):
     def __exit__(self, *args):
         """ cose the connection at the end of the context """
 
+    def _validate_effective_cert_extensions(self, cert):
+        """Validate effective X.509 extensions on an operational certificate before signing."""
+        ext_count = cert.get_extension_count()
+        if not isinstance(ext_count, int):
+            return
+
+        ext_map = {}
+        for idx in range(ext_count):
+            ext = cert.get_extension(idx)
+            ext_name = convert_byte_to_string(ext.get_short_name())
+            if ext_name in ext_map:
+                raise ValueError('Duplicate certificate extension: {0}'.format(ext_name))
+            ext_map[ext_name] = str(ext)
+
+        bc_val = ext_map.get('basicConstraints')
+        if not bc_val or 'CA:TRUE' in bc_val or 'CA:FALSE' not in bc_val:
+            raise ValueError('Unsafe operational certificate profile: BasicConstraints must be CA:FALSE')
+
+        ku_val = ext_map.get('keyUsage')
+        if not ku_val:
+            raise ValueError('Unsafe operational certificate profile: KeyUsage is required')
+        if 'Certificate Sign' in ku_val or 'CRL Sign' in ku_val:
+            raise ValueError('Unsafe operational certificate profile: KeyUsage must not include keyCertSign or cRLSign')
+        if 'Digital Signature' not in ku_val:
+            raise ValueError('Unsafe operational certificate profile: KeyUsage must include digitalSignature')
+
+        eku_val = ext_map.get('extendedKeyUsage')
+        if not eku_val or 'TLS Web Client Authentication' not in eku_val:
+            raise ValueError('Unsafe operational certificate profile: ExtendedKeyUsage must include clientAuth')
+
+        if 'subjectKeyIdentifier' not in ext_map or 'authorityKeyIdentifier' not in ext_map:
+            raise ValueError('Unsafe operational certificate profile: SKI and AKI extensions are required')
+
     def _ca_load(self):
         """ load ca key and cert """
         self.logger.debug('CAhandler._ca_load()')
@@ -47,11 +81,19 @@ class CAhandler(object):
         # open key and cert
         if 'issuing_ca_key' in self.issuer_dict:
             if os.path.exists(self.issuer_dict['issuing_ca_key']):
-                if 'passphrase' in self.issuer_dict:
-                    with open(self.issuer_dict['issuing_ca_key'], 'r') as fso:
-                        ca_key = crypto.load_privatekey(crypto.FILETYPE_PEM, fso.read(), convert_string_to_byte(self.issuer_dict['passphrase']))
+                if 'passphrase' in self.issuer_dict and self.issuer_dict['passphrase'] is not None:
+                    passphrase_bytes = (
+                        self.issuer_dict['passphrase'].encode('utf-8')
+                        if isinstance(self.issuer_dict['passphrase'], str)
+                        else self.issuer_dict['passphrase']
+                    )
+                    try:
+                        with open(self.issuer_dict['issuing_ca_key'], 'r', encoding='utf-8') as fso:
+                            ca_key = crypto.load_privatekey(crypto.FILETYPE_PEM, fso.read(), passphrase_bytes)
+                    except crypto.Error:
+                        self.logger.error('CAhandler._ca_load() failed to load encrypted issuing_ca_key (invalid key or passphrase)')
                 else:
-                    with open(self.issuer_dict['issuing_ca_key'], 'r') as fso:
+                    with open(self.issuer_dict['issuing_ca_key'], 'r', encoding='utf-8') as fso:
                         ca_key = crypto.load_privatekey(crypto.FILETYPE_PEM, fso.read())
         if 'issuing_ca_cert' in self.issuer_dict:
             if os.path.exists(self.issuer_dict['issuing_ca_cert']):
@@ -255,8 +297,8 @@ class CAhandler(object):
         if 'issuing_ca_crl' in config_dic['CAhandler']:
             self.issuer_dict['issuing_ca_crl'] = config_dic['CAhandler']['issuing_ca_crl']
         # convert passphrase
-        if 'passphrase' in self.issuer_dict:
-            self.issuer_dict['passphrase'] = self.issuer_dict['passphrase'].encode('ascii')
+        if 'passphrase' in self.issuer_dict and isinstance(self.issuer_dict['passphrase'], str):
+            self.issuer_dict['passphrase'] = self.issuer_dict['passphrase'].encode('utf-8')
         if 'openssl_conf' in config_dic['CAhandler']:
             self.openssl_conf = config_dic['CAhandler']['openssl_conf']
         if 'whitelist' in config_dic['CAhandler']:
@@ -264,6 +306,10 @@ class CAhandler(object):
         if 'blacklist' in config_dic['CAhandler']:
             self.blacklist = json.loads(config_dic['CAhandler']['blacklist'])
         self.save_cert_as_hex = config_dic.getboolean('CAhandler', 'save_cert_as_hex', fallback=False)
+        if 'Daemon' in config_dic and 'strict_mtls' in config_dic['Daemon']:
+            self.strict_mtls = config_dic.getboolean('Daemon', 'strict_mtls')
+        else:
+            self.strict_mtls = True
         self.logger.debug('CAhandler._config_load() ended')
 
     def _crl_check(self, crl, serial):
@@ -441,6 +487,19 @@ class CAhandler(object):
 
                     # creating a rest form CSR
                     req = crypto.load_certificate_request(crypto.FILETYPE_PEM, csr)
+
+                    # Only allow approved CSR extensions (subjectAltName) without duplicates
+                    approved_csr_extensions = []
+                    seen_ext_names = set()
+                    for ext in req.get_extensions():
+                        ext_name = convert_byte_to_string(ext.get_short_name())
+                        if ext_name != 'subjectAltName':
+                            raise ValueError('Unauthorized CSR extension: {0}'.format(ext_name))
+                        if ext_name in seen_ext_names:
+                            raise ValueError('Duplicate CSR extension: {0}'.format(ext_name))
+                        seen_ext_names.add(ext_name)
+                        approved_csr_extensions.append(ext)
+
                     # sign csr
                     cert = crypto.X509()
                     cert.gmtime_adj_notBefore(0)
@@ -450,32 +509,45 @@ class CAhandler(object):
                     cert.set_pubkey(req.get_pubkey())
                     cert.set_serial_number(uuid.uuid4().int)
                     cert.set_version(2)
-                    cert.add_extensions(req.get_extensions())
 
                     default_extension_list = [
                         crypto.X509Extension(convert_string_to_byte('subjectKeyIdentifier'), False, convert_string_to_byte('hash'), subject=cert),
                         crypto.X509Extension(convert_string_to_byte('authorityKeyIdentifier'), False, convert_string_to_byte('keyid:always'), issuer=ca_cert),
                         crypto.X509Extension(convert_string_to_byte('basicConstraints'), True, convert_string_to_byte('CA:FALSE')),
                         crypto.X509Extension(convert_string_to_byte('extendedKeyUsage'), False, convert_string_to_byte('clientAuth,serverAuth')),
+                        crypto.X509Extension(convert_string_to_byte('keyUsage'), True, convert_string_to_byte('digitalSignature,keyEncipherment')),
                     ]
 
                     if cert_extension_dic:
                         try:
-                            cert.add_extensions(self._certificate_extensions_add(cert_extension_dic, cert, ca_cert))
+                            profile_extensions = self._certificate_extensions_add(cert_extension_dic, cert, ca_cert)
                         except BaseException as err_:
                             self.logger.error('CAhandler.enroll() error while loading extensions form file. Use default set.\nerror: {0}'.format(err_))
-                            cert.add_extensions(default_extension_list)
+                            profile_extensions = default_extension_list
                     else:
-                        # add keyUsage if it does not exist in CSR
-                        ku_is_in = False
-                        for ext in req.get_extensions():
-                            if convert_byte_to_string(ext.get_short_name()) == 'keyUsage':
-                                ku_is_in = True
-                        if not ku_is_in:
-                            default_extension_list.append(crypto.X509Extension(convert_string_to_byte('keyUsage'), True, convert_string_to_byte('digitalSignature,keyEncipherment')))
+                        profile_extensions = default_extension_list
 
-                        # add default extensions
-                        cert.add_extensions(default_extension_list)
+                    # Deduplicate / reject conflicting SAN between CSR and CA signing profile
+                    profile_san_exts = [
+                        ext for ext in profile_extensions
+                        if isinstance(ext.get_short_name(), (bytes, str))
+                        and convert_byte_to_string(ext.get_short_name()) == 'subjectAltName'
+                    ]
+                    if self.strict_mtls and profile_san_exts and not approved_csr_extensions:
+                        raise ValueError('Unauthorized profile subjectAltName extension: CSR does not contain subjectAltName')
+                    filtered_csr_extensions = []
+                    for csr_ext in approved_csr_extensions:
+                        if profile_san_exts:
+                            if any(csr_ext.get_data() == prof_ext.get_data() for prof_ext in profile_san_exts):
+                                continue
+                            raise ValueError('Conflicting subjectAltName extensions in CSR and CA signing profile')
+                        filtered_csr_extensions.append(csr_ext)
+
+                    if filtered_csr_extensions:
+                        cert.add_extensions(filtered_csr_extensions)
+                    cert.add_extensions(profile_extensions)
+
+                    self._validate_effective_cert_extensions(cert)
 
                     cert.sign(ca_key, 'sha256')
 
@@ -487,6 +559,7 @@ class CAhandler(object):
                 else:
                     error = 'urn:ietf:params:acme:badCSR'
             except BaseException as err:
+                error = str(err)
                 self.logger.error('CAhandler.enroll() error: {0}'.format(err))
 
         self.logger.debug('CAhandler.enroll() ended')

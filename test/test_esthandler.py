@@ -22,6 +22,7 @@ class EsthanderTestCases(unittest.TestCase):
         from est_proxy.est_handler import ESTSrvHandler
         self.esthandler = ESTSrvHandler.__new__(ESTSrvHandler)
         self.esthandler.logger = logging.getLogger('test_est')
+        self.esthandler.strict_mtls = False
 
     def test_001__cacerts_split(self):
         """ _cacerts_split() two certs """

@@ -108,7 +108,7 @@ class SecureserverTestCases(unittest.TestCase):
         """ test _config_load  daemon section without key_file and cert_file """
         mock_logger.return_value = self.logger
         parser = configparser.ConfigParser()
-        parser['Daemon'] = {'foo': 'bar'}
+        parser['Daemon'] = {'foo': 'bar', 'strict_mtls': 'false'}
         mock_load_cfg.return_value = parser
         with self.assertLogs('test_est', level='INFO') as lcm:
             self.secureserver._config_load()
@@ -121,7 +121,7 @@ class SecureserverTestCases(unittest.TestCase):
         """ test _config_load  daemon section with invalid key_file """
         mock_logger.return_value = self.logger
         parser = configparser.ConfigParser()
-        parser['Daemon'] = {'key_file': 'foo'}
+        parser['Daemon'] = {'key_file': 'foo', 'strict_mtls': 'false'}
         mock_load_cfg.return_value = parser
         with self.assertLogs('test_est', level='INFO') as lcm:
             self.secureserver._config_load()
@@ -149,7 +149,7 @@ class SecureserverTestCases(unittest.TestCase):
         """ test _config_load  daemon section with correct key_file """
         mock_logger.return_value = self.logger
         parser = configparser.ConfigParser()
-        parser['Daemon'] = {'key_file': 'foo'}
+        parser['Daemon'] = {'key_file': 'foo', 'strict_mtls': 'false'}
         mock_load_cfg.return_value = parser
 
         with self.assertLogs('test_est', level='INFO') as lcm:
@@ -163,7 +163,7 @@ class SecureserverTestCases(unittest.TestCase):
         """ test _config_load  daemon section with invalid key_file """
         mock_logger.return_value = self.logger
         parser = configparser.ConfigParser()
-        parser['Daemon'] = {'cert_file': 'foo'}
+        parser['Daemon'] = {'cert_file': 'foo', 'strict_mtls': 'false'}
         mock_load_cfg.return_value = parser
         with self.assertLogs('test_est', level='INFO') as lcm:
             self.secureserver._config_load()
@@ -200,7 +200,7 @@ fmAA52ygKHBzUr9V33CkW0FhvjqkAUya5x9CqWlHoal0RVvFavnw+4ImqbE=
         """ test _config_load  daemon section with correct key_file """
         mock_logger.return_value = self.logger
         parser = configparser.ConfigParser()
-        parser['Daemon'] = {'cert_file': 'foo'}
+        parser['Daemon'] = {'cert_file': 'foo', 'strict_mtls': 'false'}
         mock_load_cfg.return_value = parser
 
         with self.assertLogs('test_est', level='INFO') as lcm:
@@ -214,6 +214,7 @@ fmAA52ygKHBzUr9V33CkW0FhvjqkAUya5x9CqWlHoal0RVvFavnw+4ImqbE=
         """ test _config_load  daemon section without key_file and cert_file """
         mock_logger.return_value = self.logger
         parser = configparser.ConfigParser()
+        parser['Daemon'] = {'strict_mtls': 'false'}
         parser['SRP'] = {'foo': 'bar'}
         mock_load_cfg.return_value = parser
         self.secureserver._config_load()
@@ -225,6 +226,7 @@ fmAA52ygKHBzUr9V33CkW0FhvjqkAUya5x9CqWlHoal0RVvFavnw+4ImqbE=
         """ test _config_load  daemon section without key_file and cert_file """
         mock_logger.return_value = self.logger
         parser = configparser.ConfigParser()
+        parser['Daemon'] = {'strict_mtls': 'false'}
         parser['SRP'] = {'userdb': 'foo'}
         mock_load_cfg.return_value = parser
         self.secureserver._config_load()
@@ -250,6 +252,7 @@ fmAA52ygKHBzUr9V33CkW0FhvjqkAUya5x9CqWlHoal0RVvFavnw+4ImqbE=
         connection = Mock()
         connection.request_post_handshake_auth = 'bsbas'
         self.secureserver.logger = self.logger
+        self.secureserver.strict_mtls = False
 
         with self.assertLogs('test_est', level='DEBUG') as lcm:
             self.assertTrue(self.secureserver.handshake(connection))

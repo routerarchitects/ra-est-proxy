@@ -14,7 +14,7 @@ import os
 import re
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, ed448, padding, rsa
 from cryptography.x509.oid import ExtensionOID, ExtendedKeyUsageOID, NameOID
 from OpenSSL import crypto
@@ -33,6 +33,8 @@ _PEM_CRL_RE = re.compile(
     r"-----BEGIN X509 CRL-----\s+.*?\s+-----END X509 CRL-----",
     re.DOTALL,
 )
+_ALLOWED_CSR_EXTENSION_OIDS = frozenset({ExtensionOID.SUBJECT_ALTERNATIVE_NAME})
+_ALLOWED_CSR_EXTENSION_SHORT_NAMES = frozenset({"subjectAltName"})
 
 
 def _cert_sha256_openssl(cert):
@@ -421,6 +423,136 @@ class StrictMTLSChecker:
         raise TLSValidationError("Client certificate failed strict mTLS trust validation.")
 
 
+def validate_operational_signing_ca(
+    signing_ca_path,
+    operational_trust,
+    birth_trust=None,
+    signing_key_path=None,
+    signing_key_passphrase=None,
+    logger=None,
+):
+    """Validate that issuing_ca_cert and issuing_ca_key are valid and authorized by operational_trust."""
+    if not signing_ca_path or not isinstance(signing_ca_path, str):
+        raise ValueError("Operational signing CA (issuing_ca_cert) is not configured.")
+    if not os.path.isfile(signing_ca_path):
+        raise ValueError("Operational signing CA file does not exist: {0}".format(signing_ca_path))
+
+    with open(signing_ca_path, "r", encoding="utf-8") as fso:
+        pem_data = fso.read()
+
+    if not pem_data or not pem_data.strip():
+        raise ValueError("Operational signing CA file is empty: {0}".format(signing_ca_path))
+
+    pem_blocks = _PEM_CERT_RE.findall(pem_data)
+    if len(pem_blocks) != 1:
+        raise ValueError(
+            "Operational signing CA file {0} must contain exactly one PEM certificate.".format(signing_ca_path)
+        )
+
+    try:
+        ca_crypto = x509.load_pem_x509_certificate(pem_blocks[0].encode("utf-8"))
+        ca_ossl = crypto.load_certificate(crypto.FILETYPE_PEM, pem_blocks[0].encode("utf-8"))
+    except Exception as err:
+        raise ValueError("Malformed operational signing CA {0}: {1}".format(signing_ca_path, err)) from err
+
+    try:
+        bc = ca_crypto.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+        if not bc.ca:
+            raise ValueError("Operational signing CA {0} does not have BasicConstraints CA:TRUE.".format(signing_ca_path))
+    except x509.ExtensionNotFound as err:
+        raise ValueError("Operational signing CA {0} is missing BasicConstraints CA:TRUE.".format(signing_ca_path)) from err
+
+    try:
+        ku = ca_crypto.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+        if not ku.key_cert_sign:
+            raise ValueError("Operational signing CA {0} lacks keyCertSign KeyUsage.".format(signing_ca_path))
+    except x509.ExtensionNotFound:
+        pass
+
+    ca_eku_err = _check_ca_eku_purpose(ca_crypto)
+    if ca_eku_err:
+        raise ValueError("Operational signing CA {0} is unsuitable: {1}".format(signing_ca_path, ca_eku_err))
+
+    fp = _cert_sha256_crypto(ca_crypto)
+    if ca_crypto.subject == ca_crypto.issuer or fp in operational_trust.root_fps:
+        raise ValueError(
+            "Operational signing CA {0} cannot be a Root CA; an authorized Operational Issuing CA is required.".format(
+                signing_ca_path
+            )
+        )
+
+    if birth_trust and fp in birth_trust.issuing_ca_fps:
+        raise ValueError(
+            "Operational signing CA {0} belongs to the Birth CA hierarchy and cannot sign operational certificates.".format(
+                signing_ca_path
+            )
+        )
+
+    if fp not in operational_trust.issuing_ca_fps:
+        raise ValueError(
+            "Operational signing CA {0} is not in the authorized Operational Issuing CA trust bundle.".format(
+                signing_ca_path
+            )
+        )
+
+    store = crypto.X509Store()
+    for root_cert in operational_trust.roots:
+        store.add_cert(root_cert)
+
+    other_intermediates = [c for c in operational_trust.intermediates if _cert_sha256_openssl(c) != fp]
+    try:
+        ctx = crypto.X509StoreContext(store, ca_ossl, chain=other_intermediates)
+        ctx.verify_certificate()
+    except crypto.X509StoreContextError as err:
+        raise ValueError(
+            "Operational signing CA {0} failed chain validation against operational_trust_file: {1}".format(
+                signing_ca_path, err
+            )
+        ) from err
+
+    if not signing_key_path or not isinstance(signing_key_path, str):
+        raise ValueError("Operational signing private key (issuing_ca_key) is not configured.")
+    if not os.path.isfile(signing_key_path):
+        raise ValueError("Operational signing private key file does not exist: {0}".format(signing_key_path))
+
+    try:
+        with open(signing_key_path, "rb") as fso:
+            key_bytes = fso.read()
+    except OSError as err:
+        raise ValueError(
+            "Operational signing private key file {0} could not be read: {1}".format(signing_key_path, err)
+        ) from err
+
+    if not key_bytes or not key_bytes.strip():
+        raise ValueError("Operational signing private key file is empty: {0}".format(signing_key_path))
+
+    password = signing_key_passphrase.encode("utf-8") if signing_key_passphrase is not None else None
+    try:
+        private_key = serialization.load_pem_private_key(key_bytes, password=password)
+    except (TypeError, ValueError) as err:
+        raise ValueError(
+            "Failed to load operational signing private key {0} (malformed key or invalid passphrase).".format(
+                signing_key_path
+            )
+        ) from err
+
+    key_spki = private_key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    cert_spki = ca_crypto.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    if key_spki != cert_spki:
+        raise ValueError(
+            "Operational signing private key {0} does not match operational signing certificate {1}.".format(
+                signing_key_path, signing_ca_path
+            )
+        )
+
+    if logger:
+        logger.info("Validated operational signing CA %s and matching private key (fp=%s)", signing_ca_path, fp[:16])
+
+
 def _load_csr(csr_data):
     """Parse a CSR submitted as PEM, base64-encoded DER (EST standard), or raw DER."""
     if not csr_data:
@@ -459,6 +591,25 @@ def _extract_san_set(extensions):
         return set()
 
 
+def validate_csr_extensions(csr, logger=None):
+    """Validate that a cryptography CSR contains only allowlisted extensions without duplicates."""
+    try:
+        extensions = csr.extensions
+    except x509.DuplicateExtension as err:
+        if logger:
+            logger.warning("CSR rejected due to duplicate extension: %s", err)
+        return (False, "CSR contains duplicate extensions.")
+
+    for ext in extensions:
+        if ext.oid not in _ALLOWED_CSR_EXTENSION_OIDS:
+            ext_name = getattr(ext.oid, "_name", None) or ext.oid.dotted_string
+            if logger:
+                logger.warning("CSR rejected due to unauthorized extension: %s", ext_name)
+            return (False, "Unauthorized CSR extension: {0}".format(ext_name))
+
+    return (True, None)
+
+
 def validate_csr_and_identity(csr_data, client_cert_chain, logger=None):
     """Verify CSR signature and bind requested identity to the authenticated client certificate.
 
@@ -478,6 +629,10 @@ def validate_csr_and_identity(csr_data, client_cert_chain, logger=None):
         if logger:
             logger.warning("CSR signature validation failed.")
         return (False, "Invalid CSR signature.")
+
+    ext_ok, ext_err = validate_csr_extensions(csr, logger=logger)
+    if not ext_ok:
+        return (False, ext_err)
 
     try:
         leaf_der = bytes(client_cert_chain.x509List[0].bytes)

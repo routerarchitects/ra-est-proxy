@@ -91,7 +91,7 @@ class HelperTestCases(unittest.TestCase):
 
     def test_008_hssrv_options_get(self):
         """ test handshake options SRP included but database load failed """
-        config_dic = {'Daemon': {'cert_file': 'cert_file', 'key_file': 'key_file'}, 'SRP': {'userdb': 'foo.db'}}
+        config_dic = {'Daemon': {'cert_file': 'cert_file', 'key_file': 'key_file', 'strict_mtls': False}, 'SRP': {'userdb': 'foo.db'}}
         foo_ = {'reqCert': True, 'sni': None, 'privateKey': 'key_file', 'certChain': 'cert_file', 'alpn': [bytearray(b'http/1.1')]}
         with self.assertLogs('test_est', level='INFO') as lcm:
             self.assertTrue(foo_.items() <= self.hssrv_options_get(self.logger, config_dic).items())
