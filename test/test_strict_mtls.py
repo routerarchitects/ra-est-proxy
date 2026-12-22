@@ -474,10 +474,10 @@ class StrictMTLSTestCases(unittest.TestCase):
         with self.assertRaises(ValueError):
             TrustBundle.from_pem_file(_tmp_pem(_to_pem(self.birth_root1)))
 
-        # Overlapping Birth and Operational Issuing CA -> startup failure
-        overlap_cfg = self._write_cfg("true", self.birth_trust_path, self.birth_trust_path)
-        with self.assertRaises(ValueError):
-            SecureServer(("127.0.0.1", 0), _StubESTHandler, cfg_file=overlap_cfg)
+        # Overlapping Birth and Operational Issuing CA -> startup succeeds when operational signer is authorized
+        overlap_cfg = self._write_cfg("true", self.op_trust_path, self.op_trust_path)
+        srv_overlap = SecureServer(("127.0.0.1", 0), _StubESTHandler, cfg_file=overlap_cfg)
+        srv_overlap.server_close()
 
     # --- Finding 3 & 4: Direct Root CA-signed leaf, unauthorized intermediate, and EKU purpose ---
 
@@ -940,10 +940,9 @@ class StrictMTLSTestCases(unittest.TestCase):
         from est_proxy.mtls import validate_operational_signing_ca
 
         op_tb = TrustBundle.from_pem_file(self.op_trust_path)
-        birth_tb = TrustBundle.from_pem_file(self.birth_trust_path)
 
         # 1. Authorized Operational Issuing CA under X.509v1 Root CA -> succeeds
-        validate_operational_signing_ca(self.op_int1_cert_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+        validate_operational_signing_ca(self.op_int1_cert_path, op_tb, signing_key_path=self.op_int1_key_path)
 
         # 2. Second approved Operational Issuing CA (migration) -> succeeds
         op_int2_path = os.path.join(self.tmpdir.name, "op-int2.crt.pem")
@@ -952,18 +951,18 @@ class StrictMTLSTestCases(unittest.TestCase):
             f.write(_to_pem(self.op_int2))
         with open(op_int2_key_path, "w", encoding="utf-8") as f:
             f.write(_key_to_pem(self.op_int2_key))
-        validate_operational_signing_ca(op_int2_path, op_tb, birth_trust=birth_tb, signing_key_path=op_int2_key_path)
+        validate_operational_signing_ca(op_int2_path, op_tb, signing_key_path=op_int2_key_path)
 
         # 3. Direct Root CA as operational signer -> rejected
         with self.assertRaises(ValueError):
-            validate_operational_signing_ca(self.op_v1_root_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+            validate_operational_signing_ca(self.op_v1_root_path, op_tb, signing_key_path=self.op_int1_key_path)
 
-        # 4. Birth Issuing CA as operational signer -> rejected
+        # 4. Birth-only Issuing CA as operational signer -> rejected
         birth_int1_path = os.path.join(self.tmpdir.name, "birth-int1.crt.pem")
         with open(birth_int1_path, "w", encoding="utf-8") as f:
             f.write(_to_pem(self.birth_int1))
         with self.assertRaises(ValueError):
-            validate_operational_signing_ca(birth_int1_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+            validate_operational_signing_ca(birth_int1_path, op_tb, signing_key_path=self.op_int1_key_path)
 
         # 5. Unauthorized intermediate under trusted Root CA -> rejected
         unauth_op_int = _sign_cert("Unauth Op Int", _gen_key(), self.op_v1_root.subject, self.op_v1_root_key, datetime.datetime.utcnow() - datetime.timedelta(days=1), datetime.datetime.utcnow() + datetime.timedelta(days=30), is_ca=True, key_usage=self.ca_ku)
@@ -971,7 +970,7 @@ class StrictMTLSTestCases(unittest.TestCase):
         with open(unauth_op_int_path, "w", encoding="utf-8") as f:
             f.write(_to_pem(unauth_op_int))
         with self.assertRaises(ValueError):
-            validate_operational_signing_ca(unauth_op_int_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+            validate_operational_signing_ca(unauth_op_int_path, op_tb, signing_key_path=self.op_int1_key_path)
 
         # 6. Expired signing CA -> rejected
         exp_op_int = _sign_cert("Expired Op Int", _gen_key(), self.op_v1_root.subject, self.op_v1_root_key, datetime.datetime.utcnow() - datetime.timedelta(days=20), datetime.datetime.utcnow() - datetime.timedelta(days=1), is_ca=True, key_usage=self.ca_ku)
@@ -979,7 +978,7 @@ class StrictMTLSTestCases(unittest.TestCase):
         with open(exp_op_int_path, "w", encoding="utf-8") as f:
             f.write(_to_pem(exp_op_int))
         with self.assertRaises(ValueError):
-            validate_operational_signing_ca(exp_op_int_path, op_tb, birth_trust=birth_tb, signing_key_path=self.op_int1_key_path)
+            validate_operational_signing_ca(exp_op_int_path, op_tb, signing_key_path=self.op_int1_key_path)
 
         # 7. Missing signing CA -> SecureServer startup fails
         bad_ca_cfg = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
@@ -1388,6 +1387,475 @@ class StrictMTLSTestCases(unittest.TestCase):
             parsed = x509.load_pem_x509_certificate(cert_leg.encode("utf-8"))
             san_ext = parsed.extensions.get_extension_for_oid(x509.oid.ExtensionOID.SUBJECT_ALTERNATIVE_NAME).value
             self.assertEqual(list(san_ext), [x509.DNSName("ap1.example.com")])
+
+    # --- Revised F1 Decision: Shared Root, Identical CA, Same SPKI Renewal/Cross-Sign, Endpoint CRL ---
+
+    def test_17_shared_root_and_identical_issuing_ca_e2e(self):
+        now = datetime.datetime.utcnow()
+        past = now - datetime.timedelta(days=10)
+        future = now + datetime.timedelta(days=365)
+
+        # B. Shared Root CA with distinct Issuing CAs (plus an unauthorized intermediate under same Root)
+        shared_root_key = _gen_key()
+        shared_root = _sign_cert("Shared Root CA", shared_root_key, _name("Shared Root CA"), shared_root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        s_birth_int_key = _gen_key()
+        s_birth_int = _sign_cert("Shared Root Birth Issuing CA", s_birth_int_key, shared_root.subject, shared_root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        s_op_int_key = _gen_key()
+        s_op_int = _sign_cert("Shared Root Operational Issuing CA", s_op_int_key, shared_root.subject, shared_root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        s_unauth_int_key = _gen_key()
+        s_unauth_int = _sign_cert("Shared Root Unauth Intermediate", s_unauth_int_key, shared_root.subject, shared_root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+
+        s_birth_leaf = _sign_cert("AP-SHARED-01", self.dev_key, s_birth_int.subject, s_birth_int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH])
+        s_op_leaf = _sign_cert("AP-SHARED-01", self.dev_key, s_op_int.subject, s_op_int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH])
+        s_unauth_leaf = _sign_cert("AP-SHARED-01", self.dev_key, s_unauth_int.subject, s_unauth_int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH])
+
+        d = self.tmpdir.name
+        sb_trust = os.path.join(d, "shared_root_birth_trust.pem")
+        so_trust = os.path.join(d, "shared_root_op_trust.pem")
+        so_key = os.path.join(d, "shared_op_int.key.pem")
+        so_cert = os.path.join(d, "shared_op_int.crt.pem")
+        so_crl = os.path.join(d, "shared_op_int.crl.pem")
+        sr_cert = os.path.join(d, "shared_root.crt.pem")
+        with open(sb_trust, "w", encoding="utf-8") as f:
+            f.write(_to_pem(shared_root) + _to_pem(s_birth_int))
+        with open(so_trust, "w", encoding="utf-8") as f:
+            f.write(_to_pem(shared_root) + _to_pem(s_op_int))
+        with open(so_key, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(s_op_int_key))
+        with open(so_cert, "w", encoding="utf-8") as f:
+            f.write(_to_pem(s_op_int))
+        with open(sr_cert, "w", encoding="utf-8") as f:
+            f.write(_to_pem(shared_root))
+        so_crl_obj = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(s_op_int.subject)
+            .last_update(past)
+            .next_update(future)
+            .sign(s_op_int_key, hashes.SHA256())
+        )
+        with open(so_crl, "wb") as f:
+            f.write(so_crl_obj.public_bytes(serialization.Encoding.PEM))
+
+        cfg_shared_root = self._write_cfg("true", sb_trust, so_trust, include_cahandler=False)
+        with open(cfg_shared_root, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {4}\n".format(so_key, so_cert, so_crl, sr_cert, self.cert_save_dir)
+            )
+        srv_sr, _ = self._start_server(cfg_shared_root, handler_cls=ESTSrvHandler)
+        try:
+            port = srv_sr.server_address[1]
+            csr = _make_csr_b64("AP-SHARED-01", self.dev_rekey)
+            # Legitimate flows succeed
+            c1, _ = self._https_request(port, "POST", "/.well-known/est/simpleenroll", s_birth_leaf, self.dev_key_path, csr)
+            self.assertEqual(c1, 200)
+            c2, _ = self._https_request(port, "POST", "/.well-known/est/simplereenroll", s_op_leaf, self.dev_key_path, csr)
+            self.assertEqual(c2, 200)
+            c3, _ = self._https_request(port, "GET", "/.well-known/est/cacerts", s_op_leaf, self.dev_key_path)
+            self.assertEqual(c3, 200)
+
+            # Role separation still enforced by issuing CA fingerprint; rejected requests never invoke enroll()
+            with patch("examples.ca_handler.openssl_ca_handler.CAhandler.enroll") as mock_enroll:
+                self.assertEqual(self._https_request(port, "POST", "/.well-known/est/simplereenroll", s_birth_leaf, self.dev_key_path, csr)[0], 401)
+                self.assertEqual(self._https_request(port, "GET", "/.well-known/est/cacerts", s_birth_leaf, self.dev_key_path)[0], 401)
+                self.assertEqual(self._https_request(port, "POST", "/.well-known/est/simpleenroll", s_op_leaf, self.dev_key_path, csr)[0], 401)
+                with self.assertRaises((ssl.SSLError, ConnectionResetError, BrokenPipeError, EOFError, IndexError)):
+                    self._https_request(port, "POST", "/.well-known/est/simpleenroll", s_unauth_leaf, self.dev_key_path, csr, extra_chain=[s_unauth_int])
+                mock_enroll.assert_not_called()
+        finally:
+            srv_sr.shutdown()
+            srv_sr.server_close()
+
+        # C. Identical Issuing CA certificate in both trust bundles
+        cfg_identical = self._write_cfg("true", so_trust, so_trust, include_cahandler=False)
+        with open(cfg_identical, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {4}\n".format(so_key, so_cert, so_crl, sr_cert, self.cert_save_dir)
+            )
+        srv_id, _ = self._start_server(cfg_identical, handler_cls=ESTSrvHandler)
+        try:
+            port_id = srv_id.server_address[1]
+            csr = _make_csr_b64("AP-SHARED-01", self.dev_rekey)
+            self.assertEqual(self._https_request(port_id, "POST", "/.well-known/est/simpleenroll", s_op_leaf, self.dev_key_path, csr)[0], 200)
+            self.assertEqual(self._https_request(port_id, "POST", "/.well-known/est/simplereenroll", s_op_leaf, self.dev_key_path, csr)[0], 200)
+            self.assertEqual(self._https_request(port_id, "GET", "/.well-known/est/cacerts", s_op_leaf, self.dev_key_path)[0], 200)
+        finally:
+            srv_id.shutdown()
+            srv_id.server_close()
+
+    def test_18_ca_renewal_cross_signed_same_spki(self):
+        now = datetime.datetime.utcnow()
+        past = now - datetime.timedelta(days=10)
+        future = now + datetime.timedelta(days=365)
+
+        # Two distinct Root CAs for genuine cross-signing
+        root1_key = _gen_key()
+        root1_cert = _sign_cert("CrossSign Root CA 1", root1_key, _name("CrossSign Root CA 1"), root1_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        root2_key = _gen_key()
+        root2_cert = _sign_cert("CrossSign Root CA 2", root2_key, _name("CrossSign Root CA 2"), root2_key, past, future, is_ca=True, key_usage=self.ca_ku)
+
+        # Two distinct Issuing CA certs sharing the SAME private/public key, cross-signed by Root 1 and Root 2
+        shared_int_key = _gen_key()
+        int_v1 = _sign_cert("Renewed Issuing CA", shared_int_key, root1_cert.subject, root1_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=101)
+        int_v2 = _sign_cert("Renewed Issuing CA", shared_int_key, root2_cert.subject, root2_key, now - datetime.timedelta(days=1), now + datetime.timedelta(days=730), is_ca=True, key_usage=self.ca_ku, serial=202)
+        int_unauth = _sign_cert("Unauth SameKey CA", shared_int_key, root1_cert.subject, root1_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=303)
+
+        leaf = _sign_cert("AP-RENEW-01", self.dev_key, int_v1.subject, shared_int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH], serial=55501)
+        leaf_revoked = _sign_cert("AP-RENEW-REV", self.dev_key, int_v1.subject, shared_int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH], serial=55502)
+        leaf_bad_eku = _sign_cert("AP-RENEW-EKU", self.dev_key, int_v1.subject, shared_int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.SERVER_AUTH], serial=55503)
+
+        d = self.tmpdir.name
+        tb_v1_path = os.path.join(d, "tb_v1.pem")
+        tb_v2_path = os.path.join(d, "tb_v2.pem")
+        tb_unauth_key_path = os.path.join(d, "tb_unauth_diff_subj.pem")
+        tb_v2_crl_path = os.path.join(d, "tb_v2_crl.pem")
+        int_v2_cert_path = os.path.join(d, "int_v2.crt.pem")
+        shared_int_key_path = os.path.join(d, "shared_int.key.pem")
+        root2_cert_path = os.path.join(d, "root2.crt.pem")
+
+        with open(tb_v1_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(root1_cert) + _to_pem(int_v1))
+        with open(tb_v2_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(root2_cert) + _to_pem(int_v2))
+        with open(tb_unauth_key_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(root1_cert) + _to_pem(int_unauth))
+        with open(int_v2_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(int_v2))
+        with open(shared_int_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(shared_int_key))
+        with open(root2_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(root2_cert))
+
+        crl_v2 = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(int_v2.subject)
+            .last_update(past)
+            .next_update(future)
+            .add_revoked_certificate(x509.RevokedCertificateBuilder().serial_number(55502).revocation_date(past).build())
+            .sign(shared_int_key, hashes.SHA256())
+        )
+        with open(tb_v2_crl_path, "wb") as f:
+            f.write(crl_v2.public_bytes(serialization.Encoding.PEM))
+
+        tb_v1 = TrustBundle.from_pem_file(tb_v1_path)
+        tb_v2 = TrustBundle.from_pem_file(tb_v2_path, crl_path=tb_v2_crl_path)
+        tb_unauth = TrustBundle.from_pem_file(tb_unauth_key_path)
+
+        # 1. Shared SPKI with different/unauthorized Issuing CA cert -> rejected
+        ok_unauth, _ = verify_client_cert_chain(X509CertChain([TlsliteX509().parse(_to_pem(leaf))]), tb_unauth)
+        self.assertFalse(ok_unauth)
+
+        # 2. Client presents [leaf, int_v1] when ONLY int_v2 (under root2) is authorized -> succeeds via authorized path!
+        ok_shadowed, _ = verify_client_cert_chain(
+            X509CertChain([TlsliteX509().parse(_to_pem(leaf)), TlsliteX509().parse(_to_pem(int_v1))]),
+            tb_v2,
+        )
+        self.assertTrue(ok_shadowed)
+
+        # 3. Alternate intermediate ordering ([leaf, int_unauth, int_v2] and [leaf, int_v1, int_v2]) -> succeeds
+        for extra in [[int_unauth, int_v2], [int_v2, int_v1]]:
+            ok_alt, _ = verify_client_cert_chain(
+                X509CertChain([TlsliteX509().parse(_to_pem(leaf))] + [TlsliteX509().parse(_to_pem(c)) for c in extra]),
+                tb_v2,
+            )
+            self.assertTrue(ok_alt)
+
+        # 4. Incompatible AKI, wrong EKU, and CRL revocation -> rejected
+        leaf_with_aki = (
+            x509.CertificateBuilder()
+            .subject_name(_name("AP-RENEW-AKI"))
+            .issuer_name(int_v1.subject)
+            .public_key(self.dev_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(past)
+            .not_valid_after(future)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(self.leaf_ku, critical=True)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier(key_identifier=b"\x01" * 20, authority_cert_issuer=None, authority_cert_serial_number=None), critical=False)
+            .sign(shared_int_key, hashes.SHA256())
+        )
+        self.assertFalse(verify_client_cert_chain(X509CertChain([TlsliteX509().parse(_to_pem(leaf_with_aki))]), tb_v1)[0])
+        self.assertFalse(verify_client_cert_chain(X509CertChain([TlsliteX509().parse(_to_pem(leaf_bad_eku))]), tb_v2)[0])
+        self.assertFalse(verify_client_cert_chain(X509CertChain([TlsliteX509().parse(_to_pem(leaf_revoked)), TlsliteX509().parse(_to_pem(int_v1))]), tb_v2)[0])
+
+        # 5. Strict-mode server startup & real HTTPS /simpleenroll, /simplereenroll, /cacerts with cross-signed CAs
+        cfg_cross = self._write_cfg("true", tb_v1_path, tb_v2_path, include_cahandler=False)
+        with open(cfg_cross, "r", encoding="utf-8") as f:
+            raw = f.read()
+        raw = raw.replace(
+            "operational_trust_file = {0}\n".format(tb_v2_path),
+            "operational_trust_file = {0}\noperational_crl_file = {1}\n".format(tb_v2_path, tb_v2_crl_path),
+            1,
+        )
+        with open(cfg_cross, "w", encoding="utf-8") as f:
+            f.write(raw)
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {4}\n".format(shared_int_key_path, int_v2_cert_path, tb_v2_crl_path, root2_cert_path, self.cert_save_dir)
+            )
+        srv, _ = self._start_server(cfg_cross, handler_cls=ESTSrvHandler)
+        try:
+            port = srv.server_address[1]
+            csr = _make_csr_b64("AP-RENEW-01", self.dev_rekey)
+            # Client presents leaf + int_v1 (older cert); /simpleenroll (tb_v1), /simplereenroll (tb_v2), /cacerts (tb_v2) all succeed!
+            self.assertEqual(self._https_request(port, "POST", "/.well-known/est/simpleenroll", leaf, self.dev_key_path, csr, extra_chain=[int_v1])[0], 200)
+            self.assertEqual(self._https_request(port, "POST", "/.well-known/est/simplereenroll", leaf, self.dev_key_path, csr, extra_chain=[int_v1])[0], 200)
+            self.assertEqual(self._https_request(port, "GET", "/.well-known/est/cacerts", leaf, self.dev_key_path, extra_chain=[int_v1])[0], 200)
+
+            # Rejected requests (revoked on operational, bad EKU, mismatched AKI) never invoke enroll()
+            with patch("examples.ca_handler.openssl_ca_handler.CAhandler.enroll") as mock_enroll:
+                self.assertEqual(
+                    self._https_request(port, "POST", "/.well-known/est/simplereenroll", leaf_revoked, self.dev_key_path, _make_csr_b64("AP-RENEW-REV", self.dev_rekey), extra_chain=[int_v1])[0],
+                    401,
+                )
+                with self.assertRaises((ssl.SSLError, ConnectionResetError, BrokenPipeError, EOFError, IndexError)):
+                    self._https_request(port, "POST", "/.well-known/est/simpleenroll", leaf_bad_eku, self.dev_key_path, _make_csr_b64("AP-RENEW-EKU", self.dev_rekey))
+                with self.assertRaises((ssl.SSLError, ConnectionResetError, BrokenPipeError, EOFError, IndexError)):
+                    self._https_request(port, "POST", "/.well-known/est/simpleenroll", leaf_with_aki, self.dev_key_path, _make_csr_b64("AP-RENEW-AKI", self.dev_rekey))
+                mock_enroll.assert_not_called()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_19_overlapping_trust_bundles_with_distinct_crl_policies(self):
+        now = datetime.datetime.utcnow()
+        past = now - datetime.timedelta(days=10)
+        future = now + datetime.timedelta(days=365)
+
+        root_key = _gen_key()
+        root_cert = _sign_cert("Overlap CRL Root", root_key, _name("Overlap CRL Root"), root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        int_key = _gen_key()
+        int_cert = _sign_cert("Overlap CRL Issuing", int_key, root_cert.subject, root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        leaf_rev = _sign_cert("AP-CRL-01", self.dev_key, int_cert.subject, int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH], serial=77777)
+
+        d = self.tmpdir.name
+        trust_path = os.path.join(d, "overlap_crl_trust.pem")
+        op_crl_path = os.path.join(d, "overlap_op_crl.pem")
+        int_key_path = os.path.join(d, "overlap_int.key.pem")
+        int_cert_path = os.path.join(d, "overlap_int.crt.pem")
+        root_cert_path = os.path.join(d, "overlap_root.crt.pem")
+
+        with open(trust_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(root_cert) + _to_pem(int_cert))
+        with open(int_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(int_key))
+        with open(int_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(int_cert))
+        with open(root_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(root_cert))
+
+        op_crl = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(int_cert.subject)
+            .last_update(past)
+            .next_update(future)
+            .add_revoked_certificate(x509.RevokedCertificateBuilder().serial_number(77777).revocation_date(past).build())
+            .sign(int_key, hashes.SHA256())
+        )
+        with open(op_crl_path, "wb") as f:
+            f.write(op_crl.public_bytes(serialization.Encoding.PEM))
+
+        # Birth has no CRL; Operational revokes serial 77777
+        cfg = self._write_cfg("true", trust_path, trust_path, include_cahandler=False)
+        with open(cfg, "a", encoding="utf-8") as f:
+            f.write("operational_crl_file = {0}\n".format(op_crl_path))
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {4}\n".format(int_key_path, int_cert_path, op_crl_path, root_cert_path, self.cert_save_dir)
+            )
+
+        srv, _ = self._start_server(cfg, handler_cls=ESTSrvHandler)
+        try:
+            port = srv.server_address[1]
+            csr = _make_csr_b64("AP-CRL-01", self.dev_rekey)
+            # Handshake succeeds via birth_trust and /simpleenroll succeeds
+            self.assertEqual(self._https_request(port, "POST", "/.well-known/est/simpleenroll", leaf_rev, self.dev_key_path, csr)[0], 200)
+            # Operational endpoints reject the revoked cert and never invoke enroll()
+            with patch("examples.ca_handler.openssl_ca_handler.CAhandler.enroll") as mock_enroll:
+                self.assertEqual(self._https_request(port, "POST", "/.well-known/est/simplereenroll", leaf_rev, self.dev_key_path, csr)[0], 401)
+                self.assertEqual(self._https_request(port, "GET", "/.well-known/est/cacerts", leaf_rev, self.dev_key_path)[0], 401)
+                mock_enroll.assert_not_called()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_20_same_root_renewal_equivalent_roots_and_multilevel_ca(self):
+        now = datetime.datetime.utcnow()
+        past = now - datetime.timedelta(days=10)
+        future = now + datetime.timedelta(days=365)
+        d = self.tmpdir.name
+
+        # 1. Same-root issuing CA renewal using the same key
+        same_root_key = _gen_key()
+        same_root = _sign_cert("SameRoot Renewal Root", same_root_key, _name("SameRoot Renewal Root"), same_root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        shared_key = _gen_key()
+        same_int_v1 = _sign_cert("SameRoot Issuing CA", shared_key, same_root.subject, same_root_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=111)
+        same_int_v2 = _sign_cert("SameRoot Issuing CA", shared_key, same_root.subject, same_root_key, now - datetime.timedelta(days=1), now + datetime.timedelta(days=730), is_ca=True, key_usage=self.ca_ku, serial=222)
+        same_leaf = _sign_cert("AP-SAMEROOT-01", self.dev_key, same_int_v1.subject, shared_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH])
+
+        sr_tb_path = os.path.join(d, "same_root_v2_tb.pem")
+        with open(sr_tb_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(same_root) + _to_pem(same_int_v2))
+        sr_tb = TrustBundle.from_pem_file(sr_tb_path)
+        self.assertTrue(
+            verify_client_cert_chain(
+                X509CertChain([TlsliteX509().parse(_to_pem(same_leaf)), TlsliteX509().parse(_to_pem(same_int_v1))]),
+                sr_tb,
+            )[0]
+        )
+
+        # 2. Multiple equivalent Root CA certificates (same Subject, different keys; Root v1 listed first, Issuing CA signed by Root v2)
+        eq_root1_key = _gen_key()
+        eq_root1 = _sign_cert("Equivalent Root CA", eq_root1_key, _name("Equivalent Root CA"), eq_root1_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=1)
+        eq_root2_key = _gen_key()
+        eq_root2 = _sign_cert("Equivalent Root CA", eq_root2_key, _name("Equivalent Root CA"), eq_root2_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=2)
+        eq_int_key = _gen_key()
+        eq_int = _sign_cert("Equivalent Issuing CA", eq_int_key, eq_root2.subject, eq_root2_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        eq_leaf = _sign_cert("AP-EQROOT-01", self.dev_key, eq_int.subject, eq_int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH])
+
+        eq_tb_path = os.path.join(d, "eq_roots_tb.pem")
+        with open(eq_tb_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(eq_root1) + _to_pem(eq_root2) + _to_pem(eq_int))
+        eq_tb = TrustBundle.from_pem_file(eq_tb_path)
+        self.assertTrue(verify_client_cert_chain(X509CertChain([TlsliteX509().parse(_to_pem(eq_leaf))]), eq_tb)[0])
+
+        # 3. Multi-level CA hierarchy (Root -> Policy CA -> Renewed Issuing CA v2 -> Leaf) when client sends older Issuing CA v1
+        ml_root_key = _gen_key()
+        ml_root = _sign_cert("MultiLevel Root CA", ml_root_key, _name("MultiLevel Root CA"), ml_root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        ml_policy_key = _gen_key()
+        ml_policy = _sign_cert("MultiLevel Policy CA", ml_policy_key, ml_root.subject, ml_root_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        ml_int_key = _gen_key()
+        ml_int_v1 = _sign_cert("MultiLevel Issuing CA", ml_int_key, ml_policy.subject, ml_policy_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=1001)
+        ml_int_v2 = _sign_cert("MultiLevel Issuing CA", ml_int_key, ml_policy.subject, ml_policy_key, now - datetime.timedelta(days=1), now + datetime.timedelta(days=730), is_ca=True, key_usage=self.ca_ku, serial=2002)
+        ml_leaf = _sign_cert("AP-MULTILEVEL-01", self.dev_key, ml_int_v1.subject, ml_int_key, past, future, key_usage=self.leaf_ku, eku=[ExtendedKeyUsageOID.CLIENT_AUTH])
+
+        ml_tb_path = os.path.join(d, "multilevel_tb.pem")
+        with open(ml_tb_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(ml_root) + _to_pem(ml_policy) + _to_pem(ml_int_v2))
+        ml_tb = TrustBundle.from_pem_file(ml_tb_path)
+        self.assertTrue(
+            verify_client_cert_chain(
+                X509CertChain([TlsliteX509().parse(_to_pem(ml_leaf)), TlsliteX509().parse(_to_pem(ml_int_v1))]),
+                ml_tb,
+            )[0]
+        )
+
+    def test_21_operational_signing_ca_equivalent_roots_and_ordering(self):
+        from est_proxy.mtls import validate_operational_signing_ca
+
+        now = datetime.datetime.utcnow()
+        past = now - datetime.timedelta(days=10)
+        future = now + datetime.timedelta(days=365)
+        d = self.tmpdir.name
+
+        eq_root1_key = _gen_key()
+        eq_root1 = _sign_cert("SameSubj Root", eq_root1_key, _name("SameSubj Root"), eq_root1_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=11)
+        eq_root2_key = _gen_key()
+        eq_root2 = _sign_cert("SameSubj Root", eq_root2_key, _name("SameSubj Root"), eq_root2_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=22)
+        eq_root3_key = _gen_key()
+        eq_root3 = _sign_cert("SameSubj Root", eq_root3_key, _name("SameSubj Root"), eq_root3_key, past, future, is_ca=True, key_usage=self.ca_ku, serial=33)
+
+        op_int_key = _gen_key()
+        op_int = _sign_cert("SameSubj Issuing", op_int_key, eq_root2.subject, eq_root2_key, past, future, is_ca=True, key_usage=self.ca_ku)
+        unauth_int_key = _gen_key()
+        unauth_int = _sign_cert("SameSubj Unauth Issuing", unauth_int_key, eq_root3.subject, eq_root3_key, past, future, is_ca=True, key_usage=self.ca_ku)
+
+        op_int_cert_path = os.path.join(d, "eq_op_int.crt.pem")
+        op_int_key_path = os.path.join(d, "eq_op_int.key.pem")
+        op_int_crl_path = os.path.join(d, "eq_op_int.crl.pem")
+        eq_root2_path = os.path.join(d, "eq_root2.crt.pem")
+        unauth_int_cert_path = os.path.join(d, "eq_unauth_int.crt.pem")
+        unauth_int_key_path = os.path.join(d, "eq_unauth_int.key.pem")
+
+        with open(op_int_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(op_int))
+        with open(op_int_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(op_int_key))
+        with open(eq_root2_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(eq_root2))
+        with open(unauth_int_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(unauth_int))
+        with open(unauth_int_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(unauth_int_key))
+        op_crl = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(op_int.subject)
+            .last_update(past)
+            .next_update(future)
+            .sign(op_int_key, hashes.SHA256())
+        )
+        with open(op_int_crl_path, "wb") as f:
+            f.write(op_crl.public_bytes(serialization.Encoding.PEM))
+
+        for order_label, root_pem in [
+            ("root1_then_root2", _to_pem(eq_root1) + _to_pem(eq_root2)),
+            ("root2_then_root1", _to_pem(eq_root2) + _to_pem(eq_root1)),
+        ]:
+            with self.subTest(order=order_label):
+                tb_path = os.path.join(d, "eq_op_tb_{0}.pem".format(order_label))
+                with open(tb_path, "w", encoding="utf-8") as f:
+                    f.write(root_pem + _to_pem(op_int))
+                tb = TrustBundle.from_pem_file(tb_path)
+                validate_operational_signing_ca(op_int_cert_path, tb, signing_key_path=op_int_key_path)
+
+                # Unauthorized signing CA (signed by eq_root3) rejected
+                with self.assertRaises(ValueError):
+                    validate_operational_signing_ca(unauth_int_cert_path, tb, signing_key_path=unauth_int_key_path)
+
+                # Strict-mode server startup + real HTTPS /simpleenroll, /simplereenroll, /cacerts
+                cfg = self._write_cfg("true", self.birth_trust_path, tb_path, include_cahandler=False)
+                with open(cfg, "a", encoding="utf-8") as f:
+                    f.write(
+                        "[CAhandler]\n"
+                        "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                        "issuing_ca_key = {0}\n"
+                        "issuing_ca_cert = {1}\n"
+                        "issuing_ca_crl = {2}\n"
+                        "ca_cert_chain_list = [\"{3}\"]\n"
+                        "cert_validity_days = 365\n"
+                        "cert_save_path = {4}\n".format(op_int_key_path, op_int_cert_path, op_int_crl_path, eq_root2_path, self.cert_save_dir)
+                    )
+                srv, _ = self._start_server(cfg, handler_cls=ESTSrvHandler)
+                try:
+                    port = srv.server_address[1]
+                    csr = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+                    c1, b1 = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr)
+                    self.assertEqual(c1, 200)
+                    issued_op = _p7_b64_to_certs(b1)[0]
+                    self.assertEqual(issued_op.issuer, op_int.subject)
+                    c2, _ = self._https_request(port, "POST", "/.well-known/est/simplereenroll", issued_op, self.rekey_path, _make_csr_b64("AP-SERIAL-001", _gen_key()))
+                    self.assertEqual(c2, 200)
+                    c3, _ = self._https_request(port, "GET", "/.well-known/est/cacerts", issued_op, self.rekey_path)
+                    self.assertEqual(c3, 200)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
 
 
 if __name__ == "__main__":

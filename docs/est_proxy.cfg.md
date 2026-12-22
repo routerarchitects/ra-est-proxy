@@ -28,7 +28,11 @@ grindsa@rlh:~# est_proxy -c  est_proxy.cfg
 ## Strict mTLS & Migration Notes
 
 - `strict_mtls` defaults to `True` (including when omitted from `[Daemon]`). Existing installations must provision `birth-trust.pem` and `operational-trust.pem` before upgrading, or explicitly set `strict_mtls = false` during migration.
-- When `strict_mtls = true` and `openssl_ca_handler` is configured, `[CAhandler] issuing_ca_cert` is validated at startup against `operational_trust_file`. Other CA backends that cannot expose their active signing CA at startup fail closed in strict mode.
+- When `strict_mtls = true` and `openssl_ca_handler` is configured, `[CAhandler] issuing_ca_cert` and `issuing_ca_key` are validated at startup against `operational_trust_file`. Other CA backends that cannot expose their active signing CA at startup fail closed in strict mode.
+- `birth_trust_file` and `operational_trust_file` may contain distinct or overlapping/identical CA hierarchies. Endpoint authorization independently validates the client certificate against the endpoint's required trust policy (`/simpleenroll` -> `birth_trust_file`; `/simplereenroll` and `/cacerts` -> `operational_trust_file`).
+- A certificate satisfying both trust policies is intentionally eligible for both enrollment operations and CA retrieval. Shared trust policies do not provide cryptographically enforced Birth-vs-Operational role separation, and compromise of a shared issuing private key affects both policies; deployments requiring strict role separation should configure disjoint authorized issuing CA keys and trust bundles.
+- Server TLS trust (`cert_file`/`key_file` vs. AP `insta.pem`) is independent of client authentication trust (`birth_trust_file`/`operational_trust_file`).
+- When overlapping trust policies are used and access must be denied across all endpoints, apply CRL revocations consistently to both `birth_crl_file` and `operational_crl_file`.
 
 ## Signing CA and Trust Configuration Restart Requirements
 

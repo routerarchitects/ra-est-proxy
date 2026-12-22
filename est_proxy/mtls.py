@@ -68,6 +68,24 @@ def _check_ca_eku_purpose(ca_crypto):
     return None
 
 
+def _verify_ca_against_roots(ca_ossl, roots, other_intermediates):
+    """Verify an intermediate/signing CA chains to at least one approved Root CA."""
+    root_stores = [_build_x509_store(roots, ssl_client_purpose=False)]
+    if len(roots) > 1:
+        root_stores.extend(_build_x509_store([r], ssl_client_purpose=False) for r in roots)
+
+    last_err = None
+    for r_store in root_stores:
+        try:
+            ctx = crypto.X509StoreContext(r_store, ca_ossl, chain=other_intermediates)
+            ctx.verify_certificate()
+            return
+        except crypto.X509StoreContextError as err:
+            if last_err is None:
+                last_err = err
+    raise last_err
+
+
 def _verify_self_signed_root(cert_ossl, cert_crypto, bundle_path, idx):
     """Cryptographically verify a self-signed Root CA and its validity period."""
     pub = cert_crypto.public_key()
@@ -217,16 +235,11 @@ class TrustBundle:
                 "Trust bundle {0} must contain at least one authorized Issuing CA certificate.".format(path)
             )
 
-        # Verify every configured intermediate CA chains to an approved Root CA in this bundle
-        root_store = crypto.X509Store()
-        for root_cert in roots:
-            root_store.add_cert(root_cert)
-
+        # Verify every configured intermediate CA chains to at least one approved Root CA in this bundle
         for idx, int_ossl, int_crypto in intermediate_meta:
             other_intermediates = [c for c in intermediates if c is not int_ossl]
             try:
-                ctx = crypto.X509StoreContext(root_store, int_ossl, chain=other_intermediates)
-                ctx.verify_certificate()
+                _verify_ca_against_roots(int_ossl, roots, other_intermediates)
             except crypto.X509StoreContextError as err:
                 raise ValueError(
                     "Intermediate CA #{0} ({1}) in trust bundle {2} failed chain validation: {3}".format(
@@ -307,6 +320,48 @@ def _check_intermediate_chain_purpose(verified_chain):
     return None
 
 
+def _build_x509_store(roots, crls=None, ssl_client_purpose=True):
+    """Build an OpenSSL X509Store with optional sslclient purpose and CRLs."""
+    store = crypto.X509Store()
+    if ssl_client_purpose:
+        _set_ssl_client_purpose(store)
+    for root_cert in roots:
+        store.add_cert(root_cert)
+    if crls:
+        for crl in crls:
+            store.add_crl(crl)
+        store.set_flags(crypto.X509StoreFlags.CRL_CHECK)
+    return store
+
+
+def _verify_candidate_chain(store, leaf_ossl, candidate_intermediates, trust_bundle):
+    """Attempt full X.509 verification with a candidate intermediate list."""
+    store_ctx = crypto.X509StoreContext(store, leaf_ossl, chain=candidate_intermediates)
+    try:
+        store_ctx.verify_certificate()
+        verified_chain = store_ctx.get_verified_chain()
+    except crypto.X509StoreContextError as err:
+        return (False, "Certificate chain verification failed: {0}".format(err))
+
+    # Require at least [leaf, issuing_ca, root_ca] so direct root-signed leaves are rejected
+    if not verified_chain or len(verified_chain) < 3:
+        return (False, "Client certificate must be issued by an authorized Issuing CA (not directly by a Root CA).")
+
+    chain_purpose_err = _check_intermediate_chain_purpose(verified_chain)
+    if chain_purpose_err:
+        return (False, chain_purpose_err)
+
+    issuing_fp = _cert_sha256_openssl(verified_chain[1])
+    if issuing_fp not in trust_bundle.issuing_ca_fps:
+        return (False, "Issuing CA is not in the approved Issuing CA list.")
+
+    root_fp = _cert_sha256_openssl(verified_chain[-1])
+    if root_fp not in trust_bundle.root_fps:
+        return (False, "Root CA is not an approved trust anchor.")
+
+    return (True, issuing_fp)
+
+
 def verify_client_cert_chain(x509_chain, trust_bundle, logger=None):
     """Verify a tlslite X509CertChain against a TrustBundle.
 
@@ -333,49 +388,47 @@ def verify_client_cert_chain(x509_chain, trust_bundle, logger=None):
     if constraint_err:
         return (False, constraint_err)
 
-    store = crypto.X509Store()
-    _set_ssl_client_purpose(store)
-    for root_cert in trust_bundle.roots:
-        store.add_cert(root_cert)
+    client_intermediates = client_ossl[1:]
+    bundle_intermediates = list(trust_bundle.intermediates)
 
-    if trust_bundle.crls:
-        for crl in trust_bundle.crls:
-            store.add_crl(crl)
-        store.set_flags(crypto.X509StoreFlags.CRL_CHECK)
+    # Prioritize configured trust-bundle intermediates, then try each authorized issuing CA
+    # individually (excluding same-subject duplicates from shadowing) so alternate valid paths
+    # in multi-level or renewed-CA hierarchies are discovered.
+    candidate_lists = [bundle_intermediates + client_intermediates]
+    for auth_int in bundle_intermediates:
+        other_bundle = [c for c in bundle_intermediates if c is not auth_int]
+        non_shadowing = [
+            c for c in other_bundle + client_intermediates
+            if c.get_subject() != auth_int.get_subject()
+        ]
+        candidate_lists.append([auth_int] + non_shadowing)
+        candidate_lists.append([auth_int] + other_bundle)
+        if client_intermediates:
+            candidate_lists.append([auth_int] + other_bundle + client_intermediates)
 
-    untrusted_intermediates = client_ossl[1:] + list(trust_bundle.intermediates)
-    store_ctx = crypto.X509StoreContext(store, leaf_ossl, chain=untrusted_intermediates)
+    # Fast path: combined root store; fallback: per-root stores for multiple equivalent roots
+    stores = [_build_x509_store(trust_bundle.roots, trust_bundle.crls)]
+    if len(trust_bundle.roots) > 1:
+        for root_cert in trust_bundle.roots:
+            stores.append(_build_x509_store([root_cert], trust_bundle.crls))
 
-    try:
-        store_ctx.verify_certificate()
-        verified_chain = store_ctx.get_verified_chain()
-    except crypto.X509StoreContextError as err:
-        return (False, "Certificate chain verification failed: {0}".format(err))
+    primary_err = None
+    for store in stores:
+        for candidates in candidate_lists:
+            ok, detail = _verify_candidate_chain(store, leaf_ossl, candidates, trust_bundle)
+            if ok:
+                if logger:
+                    logger.debug(
+                        "Client certificate verified against %s (subject=%s, issuer_fp=%s)",
+                        trust_bundle.path,
+                        leaf_crypto.subject.rfc4514_string(),
+                        detail[:16],
+                    )
+                return (True, None)
+            if primary_err is None:
+                primary_err = detail
 
-    # Require at least [leaf, issuing_ca, root_ca] so direct root-signed leaves are rejected
-    if not verified_chain or len(verified_chain) < 3:
-        return (False, "Client certificate must be issued by an authorized Issuing CA (not directly by a Root CA).")
-
-    chain_purpose_err = _check_intermediate_chain_purpose(verified_chain)
-    if chain_purpose_err:
-        return (False, chain_purpose_err)
-
-    issuing_fp = _cert_sha256_openssl(verified_chain[1])
-    if issuing_fp not in trust_bundle.issuing_ca_fps:
-        return (False, "Issuing CA is not in the approved Issuing CA list.")
-
-    root_fp = _cert_sha256_openssl(verified_chain[-1])
-    if root_fp not in trust_bundle.root_fps:
-        return (False, "Root CA is not an approved trust anchor.")
-
-    if logger:
-        logger.debug(
-            "Client certificate verified against %s (subject=%s, issuer_fp=%s)",
-            trust_bundle.path,
-            leaf_crypto.subject.rfc4514_string(),
-            issuing_fp[:16],
-        )
-    return (True, None)
+    return (False, primary_err or "Certificate chain verification failed.")
 
 
 class StrictMTLSChecker:
@@ -406,12 +459,10 @@ class StrictMTLSChecker:
 
         birth_ok, birth_err = verify_client_cert_chain(chain, self.birth_trust, logger=self.logger)
         if birth_ok:
-            connection._mtls_cert_role = "birth"
             return
 
         op_ok, op_err = verify_client_cert_chain(chain, self.operational_trust, logger=self.logger)
         if op_ok:
-            connection._mtls_cert_role = "operational"
             return
 
         if self.logger:
@@ -426,7 +477,6 @@ class StrictMTLSChecker:
 def validate_operational_signing_ca(
     signing_ca_path,
     operational_trust,
-    birth_trust=None,
     signing_key_path=None,
     signing_key_passphrase=None,
     logger=None,
@@ -481,13 +531,6 @@ def validate_operational_signing_ca(
             )
         )
 
-    if birth_trust and fp in birth_trust.issuing_ca_fps:
-        raise ValueError(
-            "Operational signing CA {0} belongs to the Birth CA hierarchy and cannot sign operational certificates.".format(
-                signing_ca_path
-            )
-        )
-
     if fp not in operational_trust.issuing_ca_fps:
         raise ValueError(
             "Operational signing CA {0} is not in the authorized Operational Issuing CA trust bundle.".format(
@@ -495,14 +538,9 @@ def validate_operational_signing_ca(
             )
         )
 
-    store = crypto.X509Store()
-    for root_cert in operational_trust.roots:
-        store.add_cert(root_cert)
-
     other_intermediates = [c for c in operational_trust.intermediates if _cert_sha256_openssl(c) != fp]
     try:
-        ctx = crypto.X509StoreContext(store, ca_ossl, chain=other_intermediates)
-        ctx.verify_certificate()
+        _verify_ca_against_roots(ca_ossl, operational_trust.roots, other_intermediates)
     except crypto.X509StoreContextError as err:
         raise ValueError(
             "Operational signing CA {0} failed chain validation against operational_trust_file: {1}".format(

@@ -23,15 +23,17 @@ Derivative of [grindsa/est_proxy](https://github.com/grindsa/est_proxy) (GPLv3).
 - return the CA/issuer chain (`cacerts`)
 - enroll (`simpleenroll`) and re-enroll (`simplereenroll`) device certificates
 
-Strict mTLS client certificate validation is **enabled by default** (`strict_mtls = true`), using separate CA hierarchies for birth and operational certificates:
+Strict mTLS client certificate validation is **enabled by default** (`strict_mtls = true`). Birth and operational trust bundles may contain either separate or shared CA hierarchies:
 
-| Endpoint | Client certificate | Server trust bundle |
+| Endpoint | Required trust bundle | Typical client certificate |
 |---|---|---|
-| `/simpleenroll` | Birth certificate (`cert.pem`) | `birth-trust.pem` |
-| `/simplereenroll` | Operational certificate (`operational.pem`) | `operational-trust.pem` |
-| `/cacerts` | Operational certificate (`operational.pem`) | `operational-trust.pem` |
+| `/simpleenroll` | `birth-trust.pem` | Birth certificate (`cert.pem`) |
+| `/simplereenroll` | `operational-trust.pem` | Operational certificate (`operational.pem`) |
+| `/cacerts` | `operational-trust.pem` | Operational certificate (`operational.pem`) |
 
-Existing AX-835 APs continue using `key.pem` and `insta.pem` without firmware changes.
+Each endpoint validates the client certificate against its configured trust bundle; a certificate trusted by both bundles is valid for all endpoints. Use separate CAs in each bundle if Birth and Operational roles must be isolated. Server TLS trust (`est-srv.crt.pem` / `insta.pem`) is independent of client trust.
+
+Existing APs continue using `key.pem` and `insta.pem` without firmware changes.
 
 You will:
 1) Build/run the proxy via Docker, and
@@ -294,7 +296,7 @@ curl -vk https://<REMOTE_HOST>:8001/.well-known/est/cacerts
 - **Permission errors**
   Verify mounted paths and file permissions: Docker must read the certs/keys inside the container.
 - **Strict mTLS startup / auth errors**
-  Verify `birth-trust.pem` and `operational-trust.pem` exist and contain valid Root + Issuing CAs (no private keys), `issuing_ca_cert` matches `issuing_ca_key` and is in `operational-trust.pem`, and each endpoint uses its matching client cert (`cert.pem` for `/simpleenroll`, `operational.pem` for `/simplereenroll` and `/cacerts`).
+  Verify `birth-trust.pem` and `operational-trust.pem` exist and contain valid Root + Issuing CAs (no private keys), `issuing_ca_cert` matches `issuing_ca_key` and is in `operational-trust.pem`, and the client certificate chains to the trust bundle required by that endpoint (`/simpleenroll` -> `birth-trust.pem`; `/simplereenroll` and `/cacerts` -> `operational-trust.pem`). If using shared CAs across both bundles, ensure CRL revocations are applied consistently to both bundles when revoking access across all endpoints.
 - **Wrong port**
   Confirm `ports: "8001:17443"` and that you’re curling `https://<host>:8001/`.
 

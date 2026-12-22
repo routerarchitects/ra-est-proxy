@@ -97,9 +97,11 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
                 self.operational_trust = TrustBundle.from_pem_file(
                     operational_trust_file, crl_path=operational_crl_file, logger=self.logger
                 )
-                if self.birth_trust.issuing_ca_fps & self.operational_trust.issuing_ca_fps:
-                    raise ValueError(
-                        "Ambiguous trust configuration: birth_trust_file and operational_trust_file share an authorized Issuing CA."
+                overlap_issuers = self.birth_trust.issuing_ca_fps & self.operational_trust.issuing_ca_fps
+                if overlap_issuers:
+                    self.logger.info(
+                        'Birth and Operational trust bundles share %d authorized Issuing CA(s); endpoint authorization remains governed independently by each trust policy.',
+                        len(overlap_issuers),
                     )
                 if 'CAhandler' not in config_dic:
                     raise ValueError(
@@ -136,7 +138,6 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
                 validate_operational_signing_ca(
                     signing_ca_path,
                     self.operational_trust,
-                    birth_trust=self.birth_trust,
                     signing_key_path=signing_key_path,
                     signing_key_passphrase=signing_key_passphrase,
                     logger=self.logger,
