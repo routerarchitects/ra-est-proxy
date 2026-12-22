@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """ handler for an openssl ca """
 from __future__ import print_function
+from datetime import timedelta
 import os
 import json
 import base64
@@ -10,6 +11,7 @@ import re
 from OpenSSL import crypto
 # pylint: disable=E0401
 from est_proxy.helper import config_load, build_pem_file, uts_now, uts_to_date_utc, b64_url_recode, cert_serial_get, convert_string_to_byte, convert_byte_to_string, csr_cn_get, csr_san_get
+from est_proxy.mtls import TrustBundle, validate_signing_ca_objects, validate_cacerts_bundle
 
 class CAhandler(object):
     """ CA  handler """
@@ -30,6 +32,11 @@ class CAhandler(object):
         self.whitelist = []
         self.blacklist = []
         self.strict_mtls = True
+        self.operational_trust = None
+        self.validated_cacerts_pem = None
+        self.validated_signing_ca = None
+        self.validated_signing_key = None
+        self.validated_cahandler_cfg = None
 
     def __enter__(self):
         """ Makes ACMEHandler a Context Manager """
@@ -76,6 +83,9 @@ class CAhandler(object):
     def _ca_load(self):
         """ load ca key and cert """
         self.logger.debug('CAhandler._ca_load()')
+        if self.strict_mtls and self.validated_signing_ca is not None and self.validated_signing_key is not None:
+            self.logger.debug('CAhandler._ca_load() using startup-validated signing material')
+            return(self.validated_signing_key, self.validated_signing_ca)
         ca_key = None
         ca_cert = None
         # open key and cert
@@ -237,20 +247,26 @@ class CAhandler(object):
         """ check config for consitency """
         self.logger.debug('CAhandler._config_check()')
         error = None
-        if 'issuing_ca_key' in self.issuer_dict and self.issuer_dict['issuing_ca_key']:
-            if not os.path.exists(self.issuer_dict['issuing_ca_key']):
-                error = 'issuing_ca_key {0} does not exist'.format(self.issuer_dict['issuing_ca_key'])
-        else:
-            error = 'issuing_ca_key not specfied in config_file'
-
-        if not error:
-            if 'issuing_ca_cert' in self.issuer_dict and self.issuer_dict['issuing_ca_cert']:
-                if not os.path.exists(self.issuer_dict['issuing_ca_cert']):
-                    error = 'issuing_ca_cert {0} does not exist'.format(self.issuer_dict['issuing_ca_cert'])
+        in_memory_strict = (
+            self.strict_mtls
+            and self.validated_signing_ca is not None
+            and self.validated_signing_key is not None
+        )
+        if not in_memory_strict:
+            if 'issuing_ca_key' in self.issuer_dict and self.issuer_dict['issuing_ca_key']:
+                if not os.path.exists(self.issuer_dict['issuing_ca_key']):
+                    error = 'issuing_ca_key {0} does not exist'.format(self.issuer_dict['issuing_ca_key'])
             else:
-                error = 'issuing_ca_cert must be specified in config file'
+                error = 'issuing_ca_key not specfied in config_file'
 
-        if not error:
+            if not error:
+                if 'issuing_ca_cert' in self.issuer_dict and self.issuer_dict['issuing_ca_cert']:
+                    if not os.path.exists(self.issuer_dict['issuing_ca_cert']):
+                        error = 'issuing_ca_cert {0} does not exist'.format(self.issuer_dict['issuing_ca_cert'])
+                else:
+                    error = 'issuing_ca_cert must be specified in config file'
+
+        if not error and not in_memory_strict:
             if 'issuing_ca_crl' in self.issuer_dict and self.issuer_dict['issuing_ca_crl']:
                 if not os.path.exists(self.issuer_dict['issuing_ca_crl']):
                     error = 'issuing_ca_crl {0} does not exist'.format(self.issuer_dict['issuing_ca_crl'])
@@ -269,7 +285,7 @@ class CAhandler(object):
                 if not os.path.exists(self.openssl_conf):
                     error = 'openssl_conf {0} does not exist'.format(self.openssl_conf)
 
-        if not error and not self.ca_cert_chain_list:
+        if not error and not in_memory_strict and not self.ca_cert_chain_list:
             error = 'ca_cert_chain_list must be specified in config file'
 
         if error:
@@ -281,35 +297,55 @@ class CAhandler(object):
     def _config_load(self):
         """" load config from file """
         self.logger.debug('CAhandler._config_load()')
-        config_dic = config_load(self.logger, cfg_file=self.cfg_file)
-        if 'issuing_ca_key' in config_dic['CAhandler']:
-            self.issuer_dict['issuing_ca_key'] = config_dic['CAhandler']['issuing_ca_key']
-        if 'issuing_ca_cert' in config_dic['CAhandler']:
-            self.issuer_dict['issuing_ca_cert'] = config_dic['CAhandler']['issuing_ca_cert']
-        if 'issuing_ca_key_passphrase' in config_dic['CAhandler']:
-            self.issuer_dict['passphrase'] = config_dic['CAhandler']['issuing_ca_key_passphrase']
-        if 'ca_cert_chain_list' in config_dic['CAhandler']:
-            self.ca_cert_chain_list = json.loads(config_dic['CAhandler']['ca_cert_chain_list'])
-        if 'cert_validity_days' in config_dic['CAhandler']:
-            self.cert_validity_days = int(config_dic['CAhandler']['cert_validity_days'])
-        if 'cert_save_path' in config_dic['CAhandler']:
-            self.cert_save_path = config_dic['CAhandler']['cert_save_path']
-        if 'issuing_ca_crl' in config_dic['CAhandler']:
-            self.issuer_dict['issuing_ca_crl'] = config_dic['CAhandler']['issuing_ca_crl']
+        if self.strict_mtls and self.validated_cahandler_cfg is not None:
+            ca_cfg = self.validated_cahandler_cfg
+            config_dic = None
+        else:
+            config_dic = config_load(self.logger, cfg_file=self.cfg_file)
+            ca_cfg = config_dic['CAhandler']
+        if 'issuing_ca_key' in ca_cfg:
+            self.issuer_dict['issuing_ca_key'] = ca_cfg['issuing_ca_key']
+        if 'issuing_ca_cert' in ca_cfg:
+            self.issuer_dict['issuing_ca_cert'] = ca_cfg['issuing_ca_cert']
+        if 'issuing_ca_key_passphrase' in ca_cfg:
+            self.issuer_dict['passphrase'] = ca_cfg['issuing_ca_key_passphrase']
+        if 'ca_cert_chain_list' in ca_cfg:
+            self.ca_cert_chain_list = json.loads(ca_cfg['ca_cert_chain_list'])
+        if 'cert_validity_days' in ca_cfg:
+            self.cert_validity_days = int(ca_cfg['cert_validity_days'])
+        if 'cert_save_path' in ca_cfg:
+            self.cert_save_path = ca_cfg['cert_save_path']
+        if 'issuing_ca_crl' in ca_cfg:
+            self.issuer_dict['issuing_ca_crl'] = ca_cfg['issuing_ca_crl']
         # convert passphrase
         if 'passphrase' in self.issuer_dict and isinstance(self.issuer_dict['passphrase'], str):
             self.issuer_dict['passphrase'] = self.issuer_dict['passphrase'].encode('utf-8')
-        if 'openssl_conf' in config_dic['CAhandler']:
-            self.openssl_conf = config_dic['CAhandler']['openssl_conf']
-        if 'whitelist' in config_dic['CAhandler']:
-            self.whitelist = json.loads(config_dic['CAhandler']['whitelist'])
-        if 'blacklist' in config_dic['CAhandler']:
-            self.blacklist = json.loads(config_dic['CAhandler']['blacklist'])
-        self.save_cert_as_hex = config_dic.getboolean('CAhandler', 'save_cert_as_hex', fallback=False)
-        if 'Daemon' in config_dic and 'strict_mtls' in config_dic['Daemon']:
-            self.strict_mtls = config_dic.getboolean('Daemon', 'strict_mtls')
+        if 'openssl_conf' in ca_cfg:
+            self.openssl_conf = ca_cfg['openssl_conf']
+        if 'whitelist' in ca_cfg:
+            self.whitelist = json.loads(ca_cfg['whitelist'])
+        if 'blacklist' in ca_cfg:
+            self.blacklist = json.loads(ca_cfg['blacklist'])
+        if config_dic is not None:
+            self.save_cert_as_hex = config_dic.getboolean('CAhandler', 'save_cert_as_hex', fallback=False)
         else:
-            self.strict_mtls = True
+            raw_hex = str(ca_cfg.get('save_cert_as_hex', 'false')).strip().lower()
+            self.save_cert_as_hex = raw_hex in ('1', 'true', 'yes', 'on')
+        if self.operational_trust is None and self.validated_signing_ca is None and config_dic is not None:
+            if 'Daemon' in config_dic and 'strict_mtls' in config_dic['Daemon']:
+                self.strict_mtls = config_dic.getboolean('Daemon', 'strict_mtls')
+            else:
+                self.strict_mtls = True
+        if self.strict_mtls and self.operational_trust is None and config_dic is not None and 'Daemon' in config_dic:
+            op_trust_file = config_dic.get(
+                'Daemon',
+                'operational_trust_file',
+                fallback='/usr/local/est_proxy/data/certs/operational-trust.pem',
+            )
+            op_crl_file = config_dic.get('Daemon', 'operational_crl_file', fallback=None)
+            self.operational_trust = TrustBundle.from_pem_file(
+                op_trust_file, crl_path=op_crl_file, logger=self.logger
+            )
         self.logger.debug('CAhandler._config_load() ended')
 
     def _crl_check(self, crl, serial):
@@ -453,6 +489,47 @@ class CAhandler(object):
         """ get ca certificates """
         self.logger.debug('CAhandler.ca_certs_get()')
 
+        if self.strict_mtls:
+            if self.operational_trust is None:
+                self.logger.error('CAhandler.ca_certs_get() failed: strict mTLS validation context is unavailable')
+                return None
+            if self.validated_cacerts_pem is not None:
+                if self.validated_signing_ca is not None and self.validated_signing_key is not None:
+                    try:
+                        validate_signing_ca_objects(
+                            self.validated_signing_ca,
+                            self.validated_signing_key,
+                            self.operational_trust,
+                            signing_ca_label=self.issuer_dict.get('issuing_ca_cert') or 'issuing_ca_cert',
+                            logger=self.logger,
+                            cacerts_pem=self.validated_cacerts_pem,
+                        )
+                    except BaseException as err:
+                        self.logger.error('CAhandler.ca_certs_get() signing hierarchy validation failed: {0}'.format(err))
+                        return None
+                return self.validated_cacerts_pem
+            try:
+                (ca_key, ca_cert) = self._ca_load()
+                cacerts_pem = validate_cacerts_bundle(
+                    self.issuer_dict.get('issuing_ca_cert'),
+                    self.ca_cert_chain_list,
+                    self.operational_trust,
+                    logger=self.logger,
+                    signing_ca_ossl=ca_cert,
+                )
+                validate_signing_ca_objects(
+                    ca_cert,
+                    ca_key,
+                    self.operational_trust,
+                    signing_ca_label=self.issuer_dict.get('issuing_ca_cert') or 'issuing_ca_cert',
+                    logger=self.logger,
+                    cacerts_pem=cacerts_pem,
+                )
+                return cacerts_pem
+            except BaseException as err:
+                self.logger.error('CAhandler.ca_certs_get() validation failed: {0}'.format(err))
+                return None
+
         # load ca cert and key
         (_ca_key, ca_cert) = self._ca_load()
         pem_chain = self._pemcertchain_generate('', convert_byte_to_string(crypto.dump_certificate(crypto.FILETYPE_PEM, ca_cert)))
@@ -479,6 +556,19 @@ class CAhandler(object):
                     # load ca cert and key
                     (ca_key, ca_cert) = self._ca_load()
 
+                    signing_info = None
+                    if self.strict_mtls:
+                        if self.operational_trust is None:
+                            raise ValueError('Strict mTLS operational trust context is unavailable.')
+                        signing_info = validate_signing_ca_objects(
+                            ca_cert,
+                            ca_key,
+                            self.operational_trust,
+                            signing_ca_label=self.issuer_dict.get('issuing_ca_cert') or 'issuing_ca_cert',
+                            logger=self.logger,
+                            cacerts_pem=self.validated_cacerts_pem,
+                        )
+
                     # load certificate_profile (if applicable)
                     if self.openssl_conf:
                         cert_extension_dic = self._certificate_extensions_load()
@@ -502,8 +592,17 @@ class CAhandler(object):
 
                     # sign csr
                     cert = crypto.X509()
-                    cert.gmtime_adj_notBefore(0)
-                    cert.gmtime_adj_notAfter(self.cert_validity_days * 86400)
+                    if signing_info is not None:
+                        now_utc = signing_info['now_utc']
+                        configured_not_after = now_utc + timedelta(days=self.cert_validity_days)
+                        effective_not_after = min(configured_not_after, signing_info['earliest_not_after'])
+                        if effective_not_after <= now_utc:
+                            raise ValueError('Operational signing hierarchy has no positive remaining validity interval.')
+                        cert.set_notBefore(now_utc.strftime('%Y%m%d%H%M%SZ').encode('ascii'))
+                        cert.set_notAfter(effective_not_after.strftime('%Y%m%d%H%M%SZ').encode('ascii'))
+                    else:
+                        cert.gmtime_adj_notBefore(0)
+                        cert.gmtime_adj_notAfter(self.cert_validity_days * 86400)
                     cert.set_issuer(ca_cert.get_subject())
                     cert.set_subject(req.get_subject())
                     cert.set_pubkey(req.get_pubkey())

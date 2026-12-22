@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """ HTTPServer based secure server """
 import importlib
+import json
 import socket
 import struct
 from socketserver import ThreadingMixIn
@@ -9,7 +10,7 @@ from tlslite.api import TLSSocketServerMixIn, parsePEMKey, X509CertChain, TLSLoc
 # from tlslite.utils.compat import b2a_hex, a2b_hex
 # pylint: disable=E0401
 from est_proxy.helper import config_load, logger_setup, hssrv_options_get, connection_log, uts_now, ca_handler_get
-from est_proxy.mtls import TrustBundle, StrictMTLSChecker, validate_operational_signing_ca
+from est_proxy.mtls import TrustBundle, StrictMTLSChecker, validate_operational_signing_ca, validate_cacerts_bundle, validate_signing_ca_objects
 
 DEFAULT_BIRTH_TRUST_FILE = '/usr/local/est_proxy/data/certs/birth-trust.pem'
 DEFAULT_OPERATIONAL_TRUST_FILE = '/usr/local/est_proxy/data/certs/operational-trust.pem'
@@ -25,6 +26,10 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
     operational_trust = None
     mtls_checker = None
     cahandler = None
+    validated_cacerts_pem = None
+    validated_signing_ca = None
+    validated_signing_key = None
+    validated_cahandler_cfg = None
 
     def __init__(self, *args, **kwargs):
         # get cfg_file name and load config
@@ -51,6 +56,10 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
         self.operational_trust = None
         self.mtls_checker = None
         self.cahandler = None
+        self.validated_cacerts_pem = None
+        self.validated_signing_ca = None
+        self.validated_signing_key = None
+        self.validated_cahandler_cfg = None
 
         if 'Daemon' in config_dic:
             self.config_dic['Daemon'] = {}
@@ -135,13 +144,38 @@ class SecureServer(ThreadingMixIn, TLSSocketServerMixIn, HTTPServer):
                 signing_ca_path = config_dic.get('CAhandler', 'issuing_ca_cert', fallback=None)
                 signing_key_path = config_dic.get('CAhandler', 'issuing_ca_key', fallback=None)
                 signing_key_passphrase = config_dic.get('CAhandler', 'issuing_ca_key_passphrase', fallback=None)
-                validate_operational_signing_ca(
+                signing_info = validate_operational_signing_ca(
                     signing_ca_path,
                     self.operational_trust,
                     signing_key_path=signing_key_path,
                     signing_key_passphrase=signing_key_passphrase,
                     logger=self.logger,
                 )
+                self.validated_signing_ca = signing_info['ca_ossl']
+                self.validated_signing_key = signing_info['ca_key_ossl']
+                chain_list_raw = config_dic.get('CAhandler', 'ca_cert_chain_list', fallback=None)
+                if not chain_list_raw:
+                    raise ValueError("Strict mTLS requires [CAhandler] ca_cert_chain_list to be configured.")
+                try:
+                    chain_list = json.loads(chain_list_raw)
+                except Exception as err:
+                    raise ValueError("Invalid [CAhandler] ca_cert_chain_list JSON: {0}".format(err)) from err
+                self.validated_cacerts_pem = validate_cacerts_bundle(
+                    signing_ca_path,
+                    chain_list,
+                    self.operational_trust,
+                    logger=self.logger,
+                    signing_ca_ossl=self.validated_signing_ca,
+                )
+                validate_signing_ca_objects(
+                    self.validated_signing_ca,
+                    self.validated_signing_key,
+                    self.operational_trust,
+                    signing_ca_label=signing_ca_path or 'issuing_ca_cert',
+                    logger=self.logger,
+                    cacerts_pem=self.validated_cacerts_pem,
+                )
+                self.validated_cahandler_cfg = dict(config_dic['CAhandler'])
                 self.mtls_checker = StrictMTLSChecker(
                     self.birth_trust, self.operational_trust, logger=self.logger
                 )

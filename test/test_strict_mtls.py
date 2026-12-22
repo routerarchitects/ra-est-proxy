@@ -1019,7 +1019,10 @@ class StrictMTLSTestCases(unittest.TestCase):
                 "[CAhandler]\n"
                 "handler_file = examples/ca_handler/openssl_ca_handler.py\n"
                 "issuing_ca_cert = {0}\n"
-                "issuing_ca_key = {1}\n".format(self.op_int1_cert_path, self.op_int1_key_path)
+                "issuing_ca_key = {1}\n"
+                "ca_cert_chain_list = [\"{2}\"]\n".format(
+                    self.op_int1_cert_path, self.op_int1_key_path, self.op_v1_root_path
+                )
             )
         srv_fp = SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_filepath)
         srv_fp.server_close()
@@ -1080,7 +1083,10 @@ class StrictMTLSTestCases(unittest.TestCase):
                 "handler_file = examples.ca_handler.openssl_ca_handler\n"
                 "issuing_ca_cert = {0}\n"
                 "issuing_ca_key = {1}\n"
-                "issuing_ca_key_passphrase = {2}\n".format(self.op_int1_cert_path, enc_key_path, enc_pass)
+                "issuing_ca_key_passphrase = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n".format(
+                    self.op_int1_cert_path, enc_key_path, enc_pass, self.op_v1_root_path
+                )
             )
         srv_enc = SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_enc_ok)
         srv_enc.server_close()
@@ -1856,6 +1862,649 @@ class StrictMTLSTestCases(unittest.TestCase):
                 finally:
                     srv.shutdown()
                     srv.server_close()
+
+    def test_22_f3_signing_hierarchy_validity_and_expiry_capping(self):
+        """F3: Enforce signing hierarchy validity, notAfter capping, expiry warnings, and fail-closed on expiry."""
+        base_now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        now_ref = [base_now]
+        ca_ku = x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False,
+            data_encipherment=False, key_agreement=False, key_cert_sign=True,
+            crl_sign=True, encipher_only=False, decipher_only=False,
+        )
+        leaf_ku = x509.KeyUsage(
+            digital_signature=True, content_commitment=False, key_encipherment=True,
+            data_encipherment=False, key_agreement=False, key_cert_sign=False,
+            crl_sign=False, encipher_only=False, decipher_only=False,
+        )
+
+        # Build a separate Operational CA hierarchy with controlled lifetimes:
+        # Root: valid [base_now - 10d, base_now + 60d]
+        # Intermediate (signer): valid [base_now - 10d, base_now + 100d] (root expires earlier!)
+        # Also a second approved Operational CA hierarchy (valid 3650d) for reenroll client auth
+        root_key = _gen_key()
+        root_cert = _sign_cert(
+            "F3-Op-Root", root_key, _name("F3-Op-Root"), root_key,
+            base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=60),
+            is_ca=True, key_usage=ca_ku,
+        )
+        signer_key = _gen_key()
+        signer_cert = _sign_cert(
+            "F3-Op-Signer", signer_key, root_cert.subject, root_key,
+            base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=100),
+            is_ca=True, key_usage=ca_ku,
+        )
+        alt_root_key = _gen_key()
+        alt_root_cert = _sign_cert(
+            "F3-Alt-Root", alt_root_key, _name("F3-Alt-Root"), alt_root_key,
+            base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650),
+            is_ca=True, key_usage=ca_ku,
+        )
+        alt_int_key = _gen_key()
+        alt_int_cert = _sign_cert(
+            "F3-Alt-Int", alt_int_key, alt_root_cert.subject, alt_root_key,
+            base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650),
+            is_ca=True, key_usage=ca_ku,
+        )
+        alt_op_leaf = _sign_cert(
+            "AP-SERIAL-001", self.dev_key, alt_int_cert.subject, alt_int_key,
+            base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650),
+            is_ca=False, key_usage=leaf_ku,
+            eku=[ExtendedKeyUsageOID.CLIENT_AUTH, ExtendedKeyUsageOID.SERVER_AUTH],
+        )
+
+        f3_dir = os.path.join(self.tmpdir.name, "f3")
+        os.makedirs(f3_dir, exist_ok=True)
+        root_path = os.path.join(f3_dir, "root.pem")
+        signer_cert_path = os.path.join(f3_dir, "signer.pem")
+        signer_key_path = os.path.join(f3_dir, "signer.key.pem")
+        signer_crl_path = os.path.join(f3_dir, "signer.crl.pem")
+        op_trust_f3 = os.path.join(f3_dir, "op-trust.pem")
+        save_dir_f3 = os.path.join(f3_dir, "issued")
+        os.makedirs(save_dir_f3, exist_ok=True)
+
+        with open(root_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(root_cert))
+        with open(signer_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(signer_cert))
+        with open(signer_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(signer_key))
+        crl_obj = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(signer_cert.subject)
+            .last_update(base_now - datetime.timedelta(days=1))
+            .next_update(base_now + datetime.timedelta(days=365))
+            .sign(signer_key, hashes.SHA256())
+        )
+        with open(signer_crl_path, "wb") as f:
+            f.write(crl_obj.public_bytes(serialization.Encoding.PEM))
+        with open(op_trust_f3, "w", encoding="utf-8") as f:
+            f.write(
+                _to_pem(root_cert)
+                + _to_pem(signer_cert)
+                + _to_pem(alt_root_cert)
+                + _to_pem(alt_int_cert)
+            )
+
+        cfg = self._write_cfg("true", self.birth_trust_path, op_trust_f3, include_cahandler=False)
+        with open(cfg, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {4}\n"
+                "save_cert_as_hex = true\n".format(
+                    signer_key_path, signer_cert_path, signer_crl_path, root_path, save_dir_f3
+                )
+            )
+
+        with patch("est_proxy.mtls._utc_now", side_effect=lambda: now_ref[0]):
+            srv, _ = self._start_server(cfg, handler_cls=ESTSrvHandler)
+            try:
+                port = srv.server_address[1]
+                # 1. Normal issuance at base_now: configured 365d is capped by root's 60d notAfter
+                csr1 = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+                c1, b1 = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr1)
+                self.assertEqual(c1, 200)
+                issued1 = _p7_b64_to_certs(b1)[0]
+                self.assertEqual(
+                    issued1.not_valid_after.replace(tzinfo=datetime.timezone.utc),
+                    root_cert.not_valid_after.replace(tzinfo=datetime.timezone.utc),
+                )
+
+                # 2. Advance clock to +40d (within 30d of root expiry at +60d): logs expiry warning and still issues
+                now_ref[0] = base_now + datetime.timedelta(days=40)
+                with self.assertLogs(srv.logger, level="WARNING") as warn_logs:
+                    c2, b2 = self._https_request(port, "POST", "/.well-known/est/simplereenroll", alt_op_leaf, self.dev_key_path, csr1)
+                self.assertEqual(c2, 200)
+                self.assertTrue(any("expires soon" in msg for msg in warn_logs.output))
+
+                # 3. Advance clock to +65d: Root CA is now expired (even though signer_cert is valid to +100d).
+                # Both /simpleenroll (valid birth cert) and /simplereenroll (valid alt operational cert) must fail HTTP 500
+                # without signing or persisting any certificate, and must NOT switch to alt_int_cert.
+                now_ref[0] = base_now + datetime.timedelta(days=65)
+                before_files = set(os.listdir(save_dir_f3))
+                with patch("OpenSSL.crypto.X509.sign") as mock_sign:
+                    c3, _ = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr1)
+                    self.assertEqual(c3, 500)
+                    c4, _ = self._https_request(port, "POST", "/.well-known/est/simplereenroll", alt_op_leaf, self.dev_key_path, csr1)
+                    self.assertEqual(c4, 500)
+                    mock_sign.assert_not_called()
+                self.assertEqual(set(os.listdir(save_dir_f3)), before_files)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+            # 4. When sufficient CA lifetime remains (cert_validity_days=30 < 60d), configured validity is preserved
+            now_ref[0] = base_now
+            cfg_short = self._write_cfg("true", self.birth_trust_path, op_trust_f3, include_cahandler=False)
+            with open(cfg_short, "a", encoding="utf-8") as f:
+                f.write(
+                    "[CAhandler]\n"
+                    "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                    "issuing_ca_key = {0}\n"
+                    "issuing_ca_cert = {1}\n"
+                    "issuing_ca_crl = {2}\n"
+                    "ca_cert_chain_list = [\"{3}\"]\n"
+                    "cert_validity_days = 30\n"
+                    "cert_save_path = {4}\n".format(
+                        signer_key_path, signer_cert_path, signer_crl_path, root_path, save_dir_f3
+                    )
+                )
+            srv_short, _ = self._start_server(cfg_short, handler_cls=ESTSrvHandler)
+            try:
+                c5, b5 = self._https_request(
+                    srv_short.server_address[1],
+                    "POST",
+                    "/.well-known/est/simpleenroll",
+                    self.birth_leaf1,
+                    self.dev_key_path,
+                    _make_csr_b64("AP-SERIAL-001", self.dev_rekey),
+                )
+                self.assertEqual(c5, 200)
+                issued_short = _p7_b64_to_certs(b5)[0]
+                self.assertEqual(
+                    issued_short.not_valid_after.replace(tzinfo=datetime.timezone.utc),
+                    base_now + datetime.timedelta(days=30),
+                )
+            finally:
+                srv_short.shutdown()
+                srv_short.server_close()
+
+            # 5. Not-yet-valid signing CA -> rejected at startup and during issuance
+            future_signer_key = _gen_key()
+            future_signer_cert = _sign_cert(
+                "F3-Future-Signer", future_signer_key, alt_root_cert.subject, alt_root_key,
+                base_now + datetime.timedelta(days=10), base_now + datetime.timedelta(days=100),
+                is_ca=True, key_usage=ca_ku,
+            )
+            future_signer_path = os.path.join(f3_dir, "future_signer.pem")
+            future_signer_key_path = os.path.join(f3_dir, "future_signer.key.pem")
+            with open(future_signer_path, "w", encoding="utf-8") as f:
+                f.write(_to_pem(future_signer_cert))
+            with open(future_signer_key_path, "w", encoding="utf-8") as f:
+                f.write(_key_to_pem(future_signer_key))
+            with open(op_trust_f3, "ab") as f:
+                f.write(future_signer_cert.public_bytes(serialization.Encoding.PEM))
+            cfg_future = self._write_cfg("true", self.birth_trust_path, op_trust_f3, include_cahandler=False)
+            with open(cfg_future, "a", encoding="utf-8") as f:
+                f.write(
+                    "[CAhandler]\n"
+                    "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                    "issuing_ca_key = {0}\n"
+                    "issuing_ca_cert = {1}\n"
+                    "issuing_ca_crl = {2}\n"
+                    "ca_cert_chain_list = [\"{3}\"]\n"
+                    "cert_validity_days = 30\n"
+                    "cert_save_path = {4}\n".format(
+                        future_signer_key_path, future_signer_path, signer_crl_path, root_path, save_dir_f3
+                    )
+                )
+            with self.assertRaises(ValueError):
+                SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_future)
+
+    def test_23_f4_cacerts_bundle_validation_and_e2e_verification(self):
+        """F4: Validate /cacerts response bundle at startup, keep in memory, and verify issued cert against /cacerts."""
+        f4_dir = os.path.join(self.tmpdir.name, "f4")
+        os.makedirs(f4_dir, exist_ok=True)
+        missing_chain = os.path.join(f4_dir, "does_not_exist.pem")
+        empty_chain = os.path.join(f4_dir, "empty.pem")
+        malformed_chain = os.path.join(f4_dir, "malformed.pem")
+        leaf_as_chain = os.path.join(f4_dir, "leaf_chain.pem")
+        unauth_root_chain = os.path.join(f4_dir, "unauth_root.pem")
+        with open(empty_chain, "w", encoding="utf-8") as f:
+            f.write("")
+        with open(malformed_chain, "w", encoding="utf-8") as f:
+            f.write("-----BEGIN CERTIFICATE-----\nnot-valid-base64\n-----END CERTIFICATE-----\n")
+        with open(leaf_as_chain, "w", encoding="utf-8") as f:
+            f.write(_to_pem(self.op_leaf1))
+        now_f4 = datetime.datetime.now(datetime.timezone.utc)
+        ca_ku_f4 = x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False,
+            data_encipherment=False, key_agreement=False, key_cert_sign=True,
+            crl_sign=True, encipher_only=False, decipher_only=False,
+        )
+        unauth_key = _gen_key()
+        unauth_root = _sign_cert(
+            "F4-Unauth-Root", unauth_key, _name("F4-Unauth-Root"), unauth_key,
+            now_f4 - datetime.timedelta(days=1), now_f4 + datetime.timedelta(days=365),
+            is_ca=True, key_usage=ca_ku_f4,
+        )
+        with open(unauth_root_chain, "w", encoding="utf-8") as f:
+            f.write(_to_pem(unauth_root))
+
+        # 1. Missing, empty, malformed, non-CA, and unauthorized chain files fail strict-mode startup
+        for bad_chain in (missing_chain, empty_chain, malformed_chain, leaf_as_chain, unauth_root_chain):
+            cfg_bad = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+            with open(cfg_bad, "a", encoding="utf-8") as f:
+                f.write(
+                    "[CAhandler]\n"
+                    "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                    "issuing_ca_key = {0}\n"
+                    "issuing_ca_cert = {1}\n"
+                    "issuing_ca_crl = {2}\n"
+                    "ca_cert_chain_list = [\"{3}\"]\n"
+                    "cert_save_path = {4}\n".format(
+                        self.op_int1_key_path, self.op_int1_cert_path, self.op_int1_crl_path, bad_chain, self.cert_save_dir
+                    )
+                )
+            with self.assertRaises(ValueError):
+                SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_bad)
+
+        # 2. Incomplete response bundle (e.g. only another intermediate, missing required root in ca_cert_chain_list)
+        # must fail startup even though root is present in operational_trust_file
+        other_int_only = os.path.join(f4_dir, "other_int_only.pem")
+        with open(other_int_only, "w", encoding="utf-8") as f:
+            f.write(_to_pem(self.op_int2))
+        cfg_incomplete = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_incomplete, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_save_path = {4}\n".format(
+                    self.op_int1_key_path, self.op_int1_cert_path, self.op_int1_crl_path, other_int_only, self.cert_save_dir
+                )
+            )
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_incomplete)
+
+        # 3. Multiple authorized Operational hierarchies in ca_cert_chain_list succeed,
+        # deleting the chain file after startup does NOT break /cacerts (in-memory validated bundle),
+        # and newly issued operational cert verifies against the returned /cacerts PKCS#7 bundle.
+        copy_root1 = os.path.join(f4_dir, "copy_root1.pem")
+        copy_op2 = os.path.join(f4_dir, "copy_op2.pem")
+        with open(copy_root1, "wb") as f:
+            f.write(self.op_v1_root.public_bytes(serialization.Encoding.PEM))
+        with open(copy_op2, "wb") as f:
+            f.write(
+                self.op_int2.public_bytes(serialization.Encoding.PEM)
+                + self.op_root2.public_bytes(serialization.Encoding.PEM)
+            )
+        cfg_multi = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, include_cahandler=False)
+        with open(cfg_multi, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\", \"{4}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {5}\n".format(
+                    self.op_int1_key_path, self.op_int1_cert_path, self.op_int1_crl_path, copy_root1, copy_op2, self.cert_save_dir
+                )
+            )
+        srv, _ = self._start_server(cfg_multi, handler_cls=ESTSrvHandler)
+        try:
+            port = srv.server_address[1]
+            # Delete chain files on disk after startup to prove /cacerts serves the in-memory validated bundle
+            os.remove(copy_root1)
+            os.remove(copy_op2)
+
+            csr = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+            c_enr, b_enr = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr)
+            self.assertEqual(c_enr, 200)
+            issued_op = _p7_b64_to_certs(b_enr)[0]
+
+            c_ca, b_ca = self._https_request(port, "GET", "/.well-known/est/cacerts", issued_op, self.rekey_path)
+            self.assertEqual(c_ca, 200)
+            returned_ca_certs = _p7_b64_to_certs(b_ca)
+            self.assertGreaterEqual(len(returned_ca_certs), 4)
+
+            # Verify the newly issued operational certificate cryptographically against the returned /cacerts bundle
+            returned_roots = [ossl_crypto.X509.from_cryptography(c) for c in returned_ca_certs if c.subject == c.issuer]
+            returned_ints = [ossl_crypto.X509.from_cryptography(c) for c in returned_ca_certs if c.subject != c.issuer]
+            verify_store = ossl_crypto.X509Store()
+            for r in returned_roots:
+                verify_store.add_cert(r)
+            ossl_crypto.X509StoreContext(
+                verify_store, ossl_crypto.X509.from_cryptography(issued_op), chain=returned_ints
+            ).verify_certificate()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. Standalone CAhandler without SecureServer cache fails closed (returns None -> HTTP 500) if chain file is removed
+        import logging
+        from examples.ca_handler.openssl_ca_handler import CAhandler
+        with open(copy_root1, "wb") as f:
+            f.write(self.op_v1_root.public_bytes(serialization.Encoding.PEM))
+        with open(copy_op2, "wb") as f:
+            f.write(
+                self.op_int2.public_bytes(serialization.Encoding.PEM)
+                + self.op_root2.public_bytes(serialization.Encoding.PEM)
+            )
+        with CAhandler(cfg_multi, logging.getLogger("test_f4")) as standalone_ca:
+            os.remove(copy_root1)
+            self.assertIsNone(standalone_ca.ca_certs_get())
+
+    def test_24_f3_f4_hardening_edge_cases(self):
+        """F3/F4: Issuing CA expiry, missing intermediate, unreadable/mixed-malformed PEM, runtime cfg tamper, missing context, and /cacerts-scoped capping."""
+        import logging
+        from est_proxy.mtls import TrustBundle, validate_cacerts_bundle, validate_signing_ca_objects, _PEM_CERT_RE
+        from examples.ca_handler.openssl_ca_handler import CAhandler
+
+        base_now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        now_ref = [base_now]
+        ca_ku = x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False,
+            data_encipherment=False, key_agreement=False, key_cert_sign=True,
+            crl_sign=True, encipher_only=False, decipher_only=False,
+        )
+        f_dir = os.path.join(self.tmpdir.name, "f3_f4_hard")
+        os.makedirs(f_dir, exist_ok=True)
+        save_dir = os.path.join(f_dir, "issued")
+        os.makedirs(save_dir, exist_ok=True)
+
+        # 1. Mixed valid cert + malformed/unexpected PEM data rejected in TrustBundle & /cacerts
+        mixed_pem = os.path.join(f_dir, "mixed.pem")
+        with open(mixed_pem, "w", encoding="utf-8") as f:
+            f.write(_to_pem(self.op_v1_root) + _to_pem(self.op_int1) + "\n-----BEGIN CERTIFICATE-----\ntruncated\n")
+        with self.assertRaises(ValueError):
+            TrustBundle.from_pem_file(mixed_pem)
+        op_trust_loaded = TrustBundle.from_pem_file(self.op_trust_path)
+        with self.assertRaises(ValueError):
+            validate_cacerts_bundle(self.op_int1_cert_path, [mixed_pem], op_trust_loaded)
+
+        # 2. Unreadable chain file fails strict-mode startup
+        unreadable = os.path.join(f_dir, "unreadable.pem")
+        with open(unreadable, "w", encoding="utf-8") as f:
+            f.write(self.op_v1_root_pem)
+        os.chmod(unreadable, 0o000)
+        try:
+            if os.geteuid() != 0:
+                with self.assertRaises(ValueError):
+                    validate_cacerts_bundle(self.op_int1_cert_path, [unreadable], op_trust_loaded)
+        finally:
+            os.chmod(unreadable, 0o600)
+
+        # 3. 3-tier hierarchy with missing intermediate in ca_cert_chain_list fails startup
+        r3_key = _gen_key()
+        r3 = _sign_cert("F4-3Tier-Root", r3_key, _name("F4-3Tier-Root"), r3_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650), is_ca=True, key_usage=ca_ku)
+        p3_key = _gen_key()
+        p3 = _sign_cert("F4-3Tier-Parent", p3_key, r3.subject, r3_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650), is_ca=True, key_usage=ca_ku)
+        i3_key = _gen_key()
+        i3 = _sign_cert("F4-3Tier-Issuer", i3_key, p3.subject, p3_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650), is_ca=True, key_usage=ca_ku)
+        r3_path = os.path.join(f_dir, "r3.pem")
+        i3_path = os.path.join(f_dir, "i3.pem")
+        t3_path = os.path.join(f_dir, "t3.pem")
+        with open(r3_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(r3))
+        with open(i3_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(i3))
+        with open(t3_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(r3) + _to_pem(p3) + _to_pem(i3))
+        tb3 = TrustBundle.from_pem_file(t3_path)
+        with self.assertRaises(ValueError):
+            validate_cacerts_bundle(i3_path, [r3_path], tb3)
+
+        # 4. Missing validation context in strict mode fails closed with the intended validation error
+        strict_no_ctx = CAhandler(False, logging.getLogger("test_f3_f4"))
+        strict_no_ctx.strict_mtls = True
+        strict_no_ctx.issuer_dict["issuing_ca_cert"] = self.op_int1_cert_path
+        strict_no_ctx.issuer_dict["issuing_ca_key"] = self.op_int1_key_path
+        strict_no_ctx.issuer_dict["issuing_ca_crl"] = self.op_int1_crl_path
+        strict_no_ctx.cert_save_path = save_dir
+        strict_no_ctx.ca_cert_chain_list = [self.op_v1_root_path]
+        self.assertIsNone(strict_no_ctx.ca_certs_get())
+        err_no_ctx, cert_no_ctx, _ = strict_no_ctx.enroll(_make_csr_b64("AP-SERIAL-001", self.dev_rekey))
+        self.assertIsNotNone(err_no_ctx)
+        self.assertIn("Strict mTLS operational trust context is unavailable", err_no_ctx)
+        self.assertIsNone(cert_no_ctx)
+
+        # 4b. /cacerts built from exact signing_ca_ossl object (not re-read file) includes its fingerprint
+        # and pathLenConstraint violation on ancestor intermediate is rejected before signing
+        tampered_signer_file = os.path.join(f_dir, "tampered_signer.pem")
+        with open(tampered_signer_file, "w", encoding="utf-8") as f:
+            f.write(_to_pem(self.op_int2))
+        op_int1_ossl = ossl_crypto.load_certificate(ossl_crypto.FILETYPE_PEM, _to_pem(self.op_int1).encode("utf-8"))
+        cacerts_from_obj = validate_cacerts_bundle(
+            tampered_signer_file, [self.op_v1_root_path], op_trust_loaded, signing_ca_ossl=op_int1_ossl
+        )
+        parsed_cacerts_fps = [
+            x509.load_pem_x509_certificate(blk.encode("utf-8")).fingerprint(hashes.SHA256())
+            for blk in _PEM_CERT_RE.findall(cacerts_from_obj)
+        ]
+        self.assertIn(self.op_int1.fingerprint(hashes.SHA256()), parsed_cacerts_fps)
+        self.assertNotIn(self.op_int2.fingerprint(hashes.SHA256()), parsed_cacerts_fps)
+
+        # Pathlen=0 on parent CA signing child issuing CA -> rejected by validate_signing_ca_objects
+        pl_root_key = _gen_key()
+        pl_root = _sign_cert("PL-Root", pl_root_key, _name("PL-Root"), pl_root_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650), is_ca=True, key_usage=ca_ku)
+        pl_parent_key = _gen_key()
+        pl_parent = (
+            x509.CertificateBuilder()
+            .subject_name(_name("PL-Parent"))
+            .issuer_name(pl_root.subject)
+            .public_key(pl_parent_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(base_now - datetime.timedelta(days=10))
+            .not_valid_after(base_now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(pl_root_key, hashes.SHA256())
+        )
+        pl_child_key = _gen_key()
+        pl_child = _sign_cert("PL-Child", pl_child_key, pl_parent.subject, pl_parent_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650), is_ca=True, key_usage=ca_ku)
+        pl_trust_path = os.path.join(f_dir, "pl_trust.pem")
+        with open(pl_trust_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(pl_root) + _to_pem(pl_parent) + _to_pem(pl_child))
+        pl_tb = TrustBundle.from_pem_file(pl_trust_path)
+        pl_child_ossl = ossl_crypto.load_certificate(ossl_crypto.FILETYPE_PEM, _to_pem(pl_child).encode("utf-8"))
+        pl_child_key_ossl = ossl_crypto.load_privatekey(ossl_crypto.FILETYPE_PEM, _key_to_pem(pl_child_key).encode("utf-8"))
+        with self.assertRaises(ValueError):
+            validate_signing_ca_objects(pl_child_ossl, pl_child_key_ossl, pl_tb)
+
+        # 4c. Two same-subject, same-key roots with different path-length constraints (pathlen=0 vs unbounded):
+        # startup and device issuance must succeed in both root orderings when a valid path exists.
+        eq_pl_key = _gen_key()
+        eq_root_pl0 = (
+            x509.CertificateBuilder()
+            .subject_name(_name("Eq-PathLen-Root"))
+            .issuer_name(_name("Eq-PathLen-Root"))
+            .public_key(eq_pl_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(base_now - datetime.timedelta(days=10))
+            .not_valid_after(base_now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(eq_pl_key, hashes.SHA256())
+        )
+        eq_root_unbounded = _sign_cert(
+            "Eq-PathLen-Root", eq_pl_key, _name("Eq-PathLen-Root"), eq_pl_key,
+            base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3650),
+            is_ca=True, key_usage=ca_ku,
+        )
+        eq_signer_key = _gen_key()
+        eq_signer = _sign_cert(
+            "Eq-PathLen-Signer", eq_signer_key, eq_root_unbounded.subject, eq_pl_key,
+            base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=365),
+            is_ca=True, key_usage=ca_ku,
+        )
+        eq_signer_path = os.path.join(f_dir, "eq_signer.pem")
+        eq_signer_key_path = os.path.join(f_dir, "eq_signer.key.pem")
+        eq_signer_crl_path = os.path.join(f_dir, "eq_signer.crl.pem")
+        with open(eq_signer_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(eq_signer))
+        with open(eq_signer_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(eq_signer_key))
+        eq_crl = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(eq_signer.subject)
+            .last_update(base_now - datetime.timedelta(days=1))
+            .next_update(base_now + datetime.timedelta(days=365))
+            .sign(eq_signer_key, hashes.SHA256())
+        )
+        with open(eq_signer_crl_path, "wb") as f:
+            f.write(eq_crl.public_bytes(serialization.Encoding.PEM))
+
+        for order_idx, root_pair in enumerate(((eq_root_pl0, eq_root_unbounded), (eq_root_unbounded, eq_root_pl0))):
+            roots_bundle = os.path.join(f_dir, "eq_pl_roots_{0}.pem".format(order_idx))
+            trust_bundle = os.path.join(f_dir, "eq_pl_trust_{0}.pem".format(order_idx))
+            with open(roots_bundle, "w", encoding="utf-8") as f:
+                f.write(_to_pem(root_pair[0]) + _to_pem(root_pair[1]))
+            with open(trust_bundle, "w", encoding="utf-8") as f:
+                f.write(_to_pem(root_pair[0]) + _to_pem(root_pair[1]) + _to_pem(eq_signer))
+            cfg_eq_pl = self._write_cfg("true", self.birth_trust_path, trust_bundle, include_cahandler=False)
+            with open(cfg_eq_pl, "a", encoding="utf-8") as f:
+                f.write(
+                    "[CAhandler]\n"
+                    "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                    "issuing_ca_key = {0}\n"
+                    "issuing_ca_cert = {1}\n"
+                    "issuing_ca_crl = {2}\n"
+                    "ca_cert_chain_list = [\"{3}\"]\n"
+                    "cert_validity_days = 365\n"
+                    "cert_save_path = {4}\n".format(
+                        eq_signer_key_path, eq_signer_path, eq_signer_crl_path, roots_bundle, save_dir
+                    )
+                )
+            srv_pl, _ = self._start_server(cfg_eq_pl, handler_cls=ESTSrvHandler)
+            try:
+                c_pl, b_pl = self._https_request(
+                    srv_pl.server_address[1],
+                    "POST",
+                    "/.well-known/est/simpleenroll",
+                    self.birth_leaf1,
+                    self.dev_key_path,
+                    _make_csr_b64("AP-SERIAL-001", self.dev_rekey),
+                )
+                self.assertEqual(c_pl, 200)
+                self.assertEqual(_p7_b64_to_certs(b_pl)[0].issuer, eq_signer.subject)
+            finally:
+                srv_pl.shutdown()
+                srv_pl.server_close()
+
+        # Startup must FAIL if operational_trust has eq_root_unbounded, but ca_cert_chain_list only has eq_root_pl0
+        pl0_only_chain = os.path.join(f_dir, "eq_pl0_only.pem")
+        with open(pl0_only_chain, "w", encoding="utf-8") as f:
+            f.write(_to_pem(eq_root_pl0))
+        cfg_pl0_only = self._write_cfg("true", self.birth_trust_path, trust_bundle, include_cahandler=False)
+        with open(cfg_pl0_only, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {4}\n".format(
+                    eq_signer_key_path, eq_signer_path, eq_signer_crl_path, pl0_only_chain, save_dir
+                )
+            )
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_pl0_only)
+
+        # 5. Issuing CA itself expires + runtime config/file tampering cannot bypass startup policy + /cacerts-scoped capping
+        # Cross-signed issuing CA: RootA (expires +50d, in /cacerts) and RootB (expires +3000d, only in operational_trust)
+        ra_key = _gen_key()
+        ra = _sign_cert("F3-ShortRoot", ra_key, _name("F3-ShortRoot"), ra_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=50), is_ca=True, key_usage=ca_ku)
+        rb_key = _gen_key()
+        rb = _sign_cert("F3-LongRoot", rb_key, _name("F3-LongRoot"), rb_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=3000), is_ca=True, key_usage=ca_ku)
+        iss_key = _gen_key()
+        iss_a = _sign_cert("F3-CrossIssuer", iss_key, ra.subject, ra_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=40), is_ca=True, key_usage=ca_ku)
+        iss_b = _sign_cert("F3-CrossIssuer", iss_key, rb.subject, rb_key, base_now - datetime.timedelta(days=10), base_now + datetime.timedelta(days=2000), is_ca=True, key_usage=ca_ku)
+
+        ra_path = os.path.join(f_dir, "ra.pem")
+        iss_a_path = os.path.join(f_dir, "iss_a.pem")
+        iss_key_path = os.path.join(f_dir, "iss.key.pem")
+        iss_crl_path = os.path.join(f_dir, "iss.crl.pem")
+        op_trust_cross = os.path.join(f_dir, "op_trust_cross.pem")
+        with open(ra_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(ra))
+        with open(iss_a_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(iss_a))
+        with open(iss_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(iss_key))
+        crl_cross = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(iss_a.subject)
+            .last_update(base_now - datetime.timedelta(days=1))
+            .next_update(base_now + datetime.timedelta(days=365))
+            .sign(iss_key, hashes.SHA256())
+        )
+        with open(iss_crl_path, "wb") as f:
+            f.write(crl_cross.public_bytes(serialization.Encoding.PEM))
+        with open(op_trust_cross, "w", encoding="utf-8") as f:
+            f.write(_to_pem(ra) + _to_pem(rb) + _to_pem(iss_a) + _to_pem(iss_b) + self.op_v1_root_pem + _to_pem(self.op_int1))
+
+        cfg_cross = self._write_cfg("true", self.birth_trust_path, op_trust_cross, include_cahandler=False)
+        with open(cfg_cross, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {4}\n".format(iss_key_path, iss_a_path, iss_crl_path, ra_path, save_dir)
+            )
+
+        with patch("est_proxy.mtls._utc_now", side_effect=lambda: now_ref[0]):
+            srv, _ = self._start_server(cfg_cross, handler_cls=ESTSrvHandler)
+            try:
+                port = srv.server_address[1]
+                # Tamper with config and signing files on disk after startup -> must NOT bypass strict mode or switch signer
+                with open(cfg_cross, "w", encoding="utf-8") as f:
+                    f.write("[Daemon]\nstrict_mtls = false\n[CAhandler]\nhandler_file = examples.ca_handler.openssl_ca_handler\n")
+                with open(iss_a_path, "w", encoding="utf-8") as f:
+                    f.write(_to_pem(self.op_int2))
+                with open(iss_key_path, "w", encoding="utf-8") as f:
+                    f.write(_key_to_pem(self.op_int2_key))
+
+                csr = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+                c_ok, b_ok = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr)
+                self.assertEqual(c_ok, 200)
+                issued_cert = _p7_b64_to_certs(b_ok)[0]
+                # Must be signed by startup-validated iss_a and capped at iss_a's +40d expiry
+                self.assertEqual(issued_cert.issuer, iss_a.subject)
+                self.assertEqual(
+                    issued_cert.not_valid_after.replace(tzinfo=datetime.timezone.utc),
+                    iss_a.not_valid_after.replace(tzinfo=datetime.timezone.utc),
+                )
+
+                # Advance past iss_a's +40d expiry (while ra is still valid to +50d):
+                # both /simpleenroll AND /cacerts must return HTTP 500 without signing
+                now_ref[0] = base_now + datetime.timedelta(days=45)
+                with patch("OpenSSL.crypto.X509.sign") as mock_sign:
+                    c_exp, _ = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr)
+                    self.assertEqual(c_exp, 500)
+                    c_ca_exp, _ = self._https_request(port, "GET", "/.well-known/est/cacerts", self.op_leaf1, self.dev_key_path)
+                    self.assertEqual(c_ca_exp, 500)
+                    mock_sign.assert_not_called()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

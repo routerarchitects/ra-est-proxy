@@ -164,7 +164,7 @@ blacklist = []
 save_cert_as_hex = true
 ```
 
-> Strict mTLS is enabled by default even when `strict_mtls` is omitted, and validates `birth_trust_file`, `operational_trust_file`, `issuing_ca_cert`, and `issuing_ca_key` at startup. Stop `est-proxy` before replacing signing CA, key, or trust bundle files, and restart after CRL updates. See [`docs/est_proxy.cfg.md`](docs/est_proxy.cfg.md) for full configuration and migration details.
+> Strict mTLS is enabled by default even when `strict_mtls` is omitted, and validates `birth_trust_file`, `operational_trust_file`, `issuing_ca_cert`, `issuing_ca_key`, and `ca_cert_chain_list` at startup (retaining the validated `/cacerts` bundle in memory). Issued operational certificate lifetimes are capped at the earliest `notAfter` in the verified signing CA hierarchy (with 30-day expiry warnings), and issuance fails if the signing hierarchy is expired or invalid. Stop `est-proxy` before replacing signing CA, key, chain, or trust bundle files, and restart after CRL updates. See [`docs/est_proxy.cfg.md`](docs/est_proxy.cfg.md) for full configuration and migration details.
 
 ---
 

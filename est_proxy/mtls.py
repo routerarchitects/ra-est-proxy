@@ -10,6 +10,7 @@ Revocation-checking policy:
 """
 import base64
 import binascii
+from datetime import datetime, timedelta, timezone
 import os
 import re
 from cryptography import x509
@@ -35,6 +36,43 @@ _PEM_CRL_RE = re.compile(
 )
 _ALLOWED_CSR_EXTENSION_OIDS = frozenset({ExtensionOID.SUBJECT_ALTERNATIVE_NAME})
 _ALLOWED_CSR_EXTENSION_SHORT_NAMES = frozenset({"subjectAltName"})
+DEFAULT_CA_EXPIRY_WARNING_DAYS = 30
+
+
+def _utc_now():
+    """Return the current UTC datetime (timezone-aware)."""
+    return datetime.now(timezone.utc)
+
+
+def _cert_not_before_utc(cert_crypto):
+    """Return timezone-aware UTC notBefore datetime for a cryptography Certificate."""
+    dt = cert_crypto.not_valid_before
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _cert_not_after_utc(cert_crypto):
+    """Return timezone-aware UTC notAfter datetime for a cryptography Certificate."""
+    dt = cert_crypto.not_valid_after
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def _extract_strict_pem_certs(pem_data, source_label):
+    """Extract PEM certificate blocks and reject unexpected/malformed data outside cert blocks."""
+    if not pem_data or not pem_data.strip():
+        raise ValueError("{0} is empty.".format(source_label))
+    blocks = _PEM_CERT_RE.findall(pem_data)
+    if not blocks:
+        raise ValueError("{0} contains no PEM certificates.".format(source_label))
+    remainder_lines = [
+        line.strip()
+        for line in _PEM_CERT_RE.sub("", pem_data).splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    if remainder_lines:
+        raise ValueError(
+            "{0} contains unexpected or malformed PEM/non-certificate data.".format(source_label)
+        )
+    return blocks
 
 
 def _cert_sha256_openssl(cert):
@@ -68,25 +106,77 @@ def _check_ca_eku_purpose(ca_crypto):
     return None
 
 
-def _verify_ca_against_roots(ca_ossl, roots, other_intermediates):
-    """Verify an intermediate/signing CA chains to at least one approved Root CA."""
-    root_stores = [_build_x509_store(roots, ssl_client_purpose=False)]
+def _check_leaf_issuance_pathlen(verified_chain):
+    """Ensure every CA in verified_chain permits issuing an end-entity leaf below verified_chain[0]."""
+    for idx, chain_cert in enumerate(verified_chain):
+        chain_crypto = chain_cert.to_cryptography()
+        try:
+            bc = chain_crypto.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+            if bc.ca and bc.path_length is not None and bc.path_length < idx:
+                raise ValueError(
+                    "CA '{0}' in operational signing hierarchy violates pathLenConstraint={1} for device certificate issuance (depth={2}).".format(
+                        chain_crypto.subject.rfc4514_string(), bc.path_length, idx
+                    )
+                )
+        except x509.ExtensionNotFound:
+            pass
+
+
+def _verify_ca_against_roots(ca_ossl, roots, other_intermediates, verify_time=None, for_leaf_issuance=False):
+    """Verify an intermediate/signing CA chains to at least one approved Root CA and return the chain."""
+    root_stores = [_build_x509_store(roots, ssl_client_purpose=False, verify_time=verify_time)]
     if len(roots) > 1:
-        root_stores.extend(_build_x509_store([r], ssl_client_purpose=False) for r in roots)
+        root_stores.extend(
+            _build_x509_store([r], ssl_client_purpose=False, verify_time=verify_time) for r in roots
+        )
 
     last_err = None
     for r_store in root_stores:
         try:
             ctx = crypto.X509StoreContext(r_store, ca_ossl, chain=other_intermediates)
             ctx.verify_certificate()
-            return
-        except crypto.X509StoreContextError as err:
+            verified_chain = ctx.get_verified_chain()
+            if for_leaf_issuance:
+                _check_leaf_issuance_pathlen(verified_chain)
+            return verified_chain
+        except (crypto.X509StoreContextError, ValueError) as err:
             if last_err is None:
                 last_err = err
     raise last_err
 
 
-def _verify_self_signed_root(cert_ossl, cert_crypto, bundle_path, idx):
+def _check_ca_cert_constraints(cert_crypto, label, allow_v1_root=False):
+    """Validate BasicConstraints, KeyUsage, and EKU for a CA certificate."""
+    is_self_issued = cert_crypto.subject == cert_crypto.issuer
+
+    try:
+        bc = cert_crypto.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+        has_bc = True
+        is_ca = bc.ca
+    except x509.ExtensionNotFound:
+        has_bc = False
+        is_ca = False
+
+    if has_bc and not is_ca:
+        raise ValueError("{0} has BasicConstraints CA:FALSE and cannot be used as a CA.".format(label))
+
+    if not has_bc:
+        if not (allow_v1_root and cert_crypto.version == x509.Version.v1 and is_self_issued):
+            raise ValueError("{0} lacks BasicConstraints CA:TRUE.".format(label))
+
+    try:
+        ku = cert_crypto.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
+        if not ku.key_cert_sign:
+            raise ValueError("{0} lacks keyCertSign KeyUsage.".format(label))
+    except x509.ExtensionNotFound:
+        pass
+
+    ca_eku_err = _check_ca_eku_purpose(cert_crypto)
+    if ca_eku_err:
+        raise ValueError("{0} is unsuitable for TLS client authentication: {1}".format(label, ca_eku_err))
+
+
+def _verify_self_signed_root(cert_ossl, cert_crypto, bundle_path, idx, verify_time=None):
     """Cryptographically verify a self-signed Root CA and its validity period."""
     pub = cert_crypto.public_key()
     try:
@@ -115,6 +205,7 @@ def _verify_self_signed_root(cert_ossl, cert_crypto, bundle_path, idx):
         ) from err
 
     store = crypto.X509Store()
+    store.set_time(verify_time or _utc_now())
     store.add_cert(cert_ossl)
     try:
         crypto.X509StoreContext(store, cert_ossl).verify_certificate()
@@ -148,12 +239,7 @@ class TrustBundle:
         with open(path, "r", encoding="utf-8") as fso:
             pem_data = fso.read()
 
-        if not pem_data or not pem_data.strip():
-            raise ValueError("Trust bundle file is empty: {0}".format(path))
-
-        pem_blocks = _PEM_CERT_RE.findall(pem_data)
-        if not pem_blocks:
-            raise ValueError("Trust bundle contains no PEM certificates: {0}".format(path))
+        pem_blocks = _extract_strict_pem_certs(pem_data, "Trust bundle {0}".format(path))
 
         roots = []
         intermediates = []
@@ -320,9 +406,10 @@ def _check_intermediate_chain_purpose(verified_chain):
     return None
 
 
-def _build_x509_store(roots, crls=None, ssl_client_purpose=True):
-    """Build an OpenSSL X509Store with optional sslclient purpose and CRLs."""
+def _build_x509_store(roots, crls=None, ssl_client_purpose=True, verify_time=None):
+    """Build an OpenSSL X509Store with optional sslclient purpose, CRLs, and verification time."""
     store = crypto.X509Store()
+    store.set_time(verify_time or _utc_now())
     if ssl_client_purpose:
         _set_ssl_client_purpose(store)
     for root_cert in roots:
@@ -474,12 +561,142 @@ class StrictMTLSChecker:
         raise TLSValidationError("Client certificate failed strict mTLS trust validation.")
 
 
+def validate_signing_ca_objects(
+    ca_ossl,
+    ca_key_ossl,
+    operational_trust,
+    signing_ca_label="issuing_ca_cert",
+    logger=None,
+    warning_days=DEFAULT_CA_EXPIRY_WARNING_DAYS,
+    verify_time=None,
+    cacerts_pem=None,
+):
+    """Validate loaded signing CA certificate and private key objects against operational_trust.
+
+    When ``cacerts_pem`` is provided, also requires a complete authorized path within
+    that validated ``/cacerts`` response bundle and caps lifetime against it.
+    Returns a dict with ``verified_chain``, ``earliest_not_after``, ``now_utc``,
+    ``fingerprint``, ``ca_ossl``, and ``ca_key_ossl``.
+    """
+    if operational_trust is None:
+        raise ValueError("Operational trust bundle is not configured.")
+    if ca_ossl is None:
+        raise ValueError("Operational signing CA ({0}) could not be loaded.".format(signing_ca_label))
+    if ca_key_ossl is None:
+        raise ValueError("Operational signing private key for {0} could not be loaded.".format(signing_ca_label))
+
+    ca_crypto = ca_ossl.to_cryptography()
+    _check_ca_cert_constraints(
+        ca_crypto,
+        "Operational signing CA {0}".format(signing_ca_label),
+        allow_v1_root=False,
+    )
+
+    fp = _cert_sha256_crypto(ca_crypto)
+    if ca_crypto.subject == ca_crypto.issuer or fp in operational_trust.root_fps:
+        raise ValueError(
+            "Operational signing CA {0} cannot be a Root CA; an authorized Operational Issuing CA is required.".format(
+                signing_ca_label
+            )
+        )
+
+    if fp not in operational_trust.issuing_ca_fps:
+        raise ValueError(
+            "Operational signing CA {0} is not in the authorized Operational Issuing CA trust bundle.".format(
+                signing_ca_label
+            )
+        )
+
+    now_utc = verify_time or _utc_now()
+    if cacerts_pem is not None:
+        cacerts_blocks = _extract_strict_pem_certs(cacerts_pem, "/cacerts response bundle")
+        roots_for_verify = []
+        ints_for_verify = []
+        for blk in cacerts_blocks:
+            c_ossl = crypto.load_certificate(crypto.FILETYPE_PEM, blk.encode("utf-8"))
+            c_crypto = c_ossl.to_cryptography()
+            c_fp = _cert_sha256_crypto(c_crypto)
+            if c_crypto.subject == c_crypto.issuer:
+                if c_fp in operational_trust.root_fps:
+                    roots_for_verify.append(c_ossl)
+            elif c_fp != fp and c_fp in operational_trust.issuing_ca_fps:
+                ints_for_verify.append(c_ossl)
+        if not roots_for_verify:
+            raise ValueError("/cacerts response bundle contains no approved Operational Root CA.")
+    else:
+        roots_for_verify = operational_trust.roots
+        ints_for_verify = [c for c in operational_trust.intermediates if _cert_sha256_openssl(c) != fp]
+
+    try:
+        verified_chain = _verify_ca_against_roots(
+            ca_ossl, roots_for_verify, ints_for_verify, verify_time=now_utc, for_leaf_issuance=True
+        )
+    except (crypto.X509StoreContextError, ValueError) as err:
+        raise ValueError(
+            "Operational signing CA {0} failed chain validation against operational_trust_file: {1}".format(
+                signing_ca_label, err
+            )
+        ) from err
+
+    if not verified_chain or len(verified_chain) < 2:
+        raise ValueError(
+            "Operational signing CA {0} did not resolve to an approved Operational Root CA.".format(signing_ca_label)
+        )
+
+    # Verify private key matches signing CA certificate
+    ca_key_crypto = ca_key_ossl.to_cryptography_key()
+    key_spki = ca_key_crypto.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    cert_spki = ca_crypto.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    if key_spki != cert_spki:
+        raise ValueError(
+            "Operational signing private key does not match operational signing certificate {0}.".format(
+                signing_ca_label
+            )
+        )
+
+    earliest_not_after = None
+    warn_delta = timedelta(days=warning_days) if warning_days is not None and warning_days > 0 else None
+    for chain_cert in verified_chain:
+        chain_crypto = chain_cert.to_cryptography()
+        not_before = _cert_not_before_utc(chain_crypto)
+        not_after = _cert_not_after_utc(chain_crypto)
+        if now_utc < not_before or now_utc >= not_after:
+            raise ValueError(
+                "Certificate '{0}' in operational signing hierarchy has no positive remaining validity at {1}.".format(
+                    chain_crypto.subject.rfc4514_string(), now_utc.isoformat()
+                )
+            )
+        if warn_delta is not None and (not_after - now_utc) <= warn_delta and logger:
+            logger.warning(
+                "Operational signing hierarchy CA '%s' expires soon on %s (within %d days).",
+                chain_crypto.subject.rfc4514_string(),
+                not_after.isoformat(),
+                warning_days,
+            )
+        if earliest_not_after is None or not_after < earliest_not_after:
+            earliest_not_after = not_after
+
+    return {
+        "verified_chain": verified_chain,
+        "earliest_not_after": earliest_not_after,
+        "now_utc": now_utc,
+        "fingerprint": fp,
+        "ca_ossl": ca_ossl,
+        "ca_key_ossl": ca_key_ossl,
+    }
+
+
 def validate_operational_signing_ca(
     signing_ca_path,
     operational_trust,
     signing_key_path=None,
     signing_key_passphrase=None,
     logger=None,
+    warning_days=DEFAULT_CA_EXPIRY_WARNING_DAYS,
 ):
     """Validate that issuing_ca_cert and issuing_ca_key are valid and authorized by operational_trust."""
     if not signing_ca_path or not isinstance(signing_ca_path, str):
@@ -490,63 +707,16 @@ def validate_operational_signing_ca(
     with open(signing_ca_path, "r", encoding="utf-8") as fso:
         pem_data = fso.read()
 
-    if not pem_data or not pem_data.strip():
-        raise ValueError("Operational signing CA file is empty: {0}".format(signing_ca_path))
-
-    pem_blocks = _PEM_CERT_RE.findall(pem_data)
+    pem_blocks = _extract_strict_pem_certs(pem_data, "Operational signing CA {0}".format(signing_ca_path))
     if len(pem_blocks) != 1:
         raise ValueError(
             "Operational signing CA file {0} must contain exactly one PEM certificate.".format(signing_ca_path)
         )
 
     try:
-        ca_crypto = x509.load_pem_x509_certificate(pem_blocks[0].encode("utf-8"))
         ca_ossl = crypto.load_certificate(crypto.FILETYPE_PEM, pem_blocks[0].encode("utf-8"))
     except Exception as err:
         raise ValueError("Malformed operational signing CA {0}: {1}".format(signing_ca_path, err)) from err
-
-    try:
-        bc = ca_crypto.extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
-        if not bc.ca:
-            raise ValueError("Operational signing CA {0} does not have BasicConstraints CA:TRUE.".format(signing_ca_path))
-    except x509.ExtensionNotFound as err:
-        raise ValueError("Operational signing CA {0} is missing BasicConstraints CA:TRUE.".format(signing_ca_path)) from err
-
-    try:
-        ku = ca_crypto.extensions.get_extension_for_oid(ExtensionOID.KEY_USAGE).value
-        if not ku.key_cert_sign:
-            raise ValueError("Operational signing CA {0} lacks keyCertSign KeyUsage.".format(signing_ca_path))
-    except x509.ExtensionNotFound:
-        pass
-
-    ca_eku_err = _check_ca_eku_purpose(ca_crypto)
-    if ca_eku_err:
-        raise ValueError("Operational signing CA {0} is unsuitable: {1}".format(signing_ca_path, ca_eku_err))
-
-    fp = _cert_sha256_crypto(ca_crypto)
-    if ca_crypto.subject == ca_crypto.issuer or fp in operational_trust.root_fps:
-        raise ValueError(
-            "Operational signing CA {0} cannot be a Root CA; an authorized Operational Issuing CA is required.".format(
-                signing_ca_path
-            )
-        )
-
-    if fp not in operational_trust.issuing_ca_fps:
-        raise ValueError(
-            "Operational signing CA {0} is not in the authorized Operational Issuing CA trust bundle.".format(
-                signing_ca_path
-            )
-        )
-
-    other_intermediates = [c for c in operational_trust.intermediates if _cert_sha256_openssl(c) != fp]
-    try:
-        _verify_ca_against_roots(ca_ossl, operational_trust.roots, other_intermediates)
-    except crypto.X509StoreContextError as err:
-        raise ValueError(
-            "Operational signing CA {0} failed chain validation against operational_trust_file: {1}".format(
-                signing_ca_path, err
-            )
-        ) from err
 
     if not signing_key_path or not isinstance(signing_key_path, str):
         raise ValueError("Operational signing private key (issuing_ca_key) is not configured.")
@@ -574,21 +744,143 @@ def validate_operational_signing_ca(
             )
         ) from err
 
-    key_spki = private_key.public_key().public_bytes(
-        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    ca_key_ossl = crypto.PKey.from_cryptography_key(private_key)
+    info = validate_signing_ca_objects(
+        ca_ossl,
+        ca_key_ossl,
+        operational_trust,
+        signing_ca_label=signing_ca_path,
+        logger=logger,
+        warning_days=warning_days,
     )
-    cert_spki = ca_crypto.public_key().public_bytes(
-        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-    )
-    if key_spki != cert_spki:
-        raise ValueError(
-            "Operational signing private key {0} does not match operational signing certificate {1}.".format(
-                signing_key_path, signing_ca_path
-            )
-        )
 
     if logger:
-        logger.info("Validated operational signing CA %s and matching private key (fp=%s)", signing_ca_path, fp[:16])
+        logger.info(
+            "Validated operational signing CA %s and matching private key (fp=%s)",
+            signing_ca_path,
+            info["fingerprint"][:16],
+        )
+    return info
+
+
+def validate_cacerts_bundle(
+    signing_ca_path,
+    chain_file_list,
+    operational_trust,
+    logger=None,
+    verify_time=None,
+    signing_ca_ossl=None,
+):
+    """Validate issuing_ca_cert (or pre-loaded signing_ca_ossl) and ca_cert_chain_list for /cacerts.
+
+    Returns the validated, deduplicated PEM certificate bundle string.
+    """
+    if operational_trust is None:
+        raise ValueError("Operational trust bundle is not configured.")
+    if not chain_file_list or not isinstance(chain_file_list, (list, tuple)):
+        raise ValueError("Strict mTLS requires non-empty ca_cert_chain_list for /cacerts.")
+
+    if signing_ca_ossl is not None:
+        signing_ossl = signing_ca_ossl
+        signing_crypto = signing_ossl.to_cryptography()
+        signing_pem_block = crypto.dump_certificate(crypto.FILETYPE_PEM, signing_ossl).decode("utf-8").strip()
+        signing_label = signing_ca_path or signing_crypto.subject.rfc4514_string()
+    else:
+        if not signing_ca_path or not isinstance(signing_ca_path, str) or not os.path.isfile(signing_ca_path):
+            raise ValueError("Operational signing CA file does not exist: {0}".format(signing_ca_path))
+        with open(signing_ca_path, "r", encoding="utf-8") as fso:
+            signing_pem = fso.read()
+        signing_blocks = _extract_strict_pem_certs(signing_pem, "Operational signing CA {0}".format(signing_ca_path))
+        if len(signing_blocks) != 1:
+            raise ValueError(
+                "Operational signing CA file {0} must contain exactly one PEM certificate.".format(signing_ca_path)
+            )
+        try:
+            signing_ossl = crypto.load_certificate(crypto.FILETYPE_PEM, signing_blocks[0].encode("utf-8"))
+            signing_crypto = signing_ossl.to_cryptography()
+        except Exception as err:
+            raise ValueError("Malformed operational signing CA {0}: {1}".format(signing_ca_path, err)) from err
+        signing_pem_block = signing_blocks[0].strip()
+        signing_label = signing_ca_path
+
+    _check_ca_cert_constraints(signing_crypto, "Operational signing CA {0}".format(signing_label), allow_v1_root=False)
+    signing_fp = _cert_sha256_crypto(signing_crypto)
+    if signing_fp not in operational_trust.issuing_ca_fps:
+        raise ValueError(
+            "Operational signing CA {0} is not authorized in operational_trust_file.".format(signing_label)
+        )
+
+    bundle_roots = []
+    bundle_intermediates = [signing_ossl]
+    bundle_intermediate_meta = [(signing_label, signing_ossl, signing_crypto)]
+    seen_fps = {signing_fp}
+    ordered_pems = [signing_pem_block + "\n"]
+
+    for chain_path in chain_file_list:
+        if not chain_path or not isinstance(chain_path, str):
+            raise ValueError("Invalid entry in ca_cert_chain_list: {0}".format(chain_path))
+        if not os.path.isfile(chain_path):
+            raise ValueError("Configured ca_cert_chain_list file does not exist: {0}".format(chain_path))
+        try:
+            with open(chain_path, "r", encoding="utf-8") as fso:
+                pem_data = fso.read()
+        except OSError as err:
+            raise ValueError("Configured ca_cert_chain_list file {0} could not be read: {1}".format(chain_path, err)) from err
+        blocks = _extract_strict_pem_certs(pem_data, "Configured ca_cert_chain_list file {0}".format(chain_path))
+
+        for idx, block in enumerate(blocks):
+            label = "Certificate #{0} in ca_cert_chain_list file {1}".format(idx + 1, chain_path)
+            try:
+                cert_ossl = crypto.load_certificate(crypto.FILETYPE_PEM, block.encode("utf-8"))
+                cert_crypto = cert_ossl.to_cryptography()
+            except Exception as err:
+                raise ValueError("Malformed {0}: {1}".format(label, err)) from err
+
+            _check_ca_cert_constraints(cert_crypto, label, allow_v1_root=True)
+            fp = _cert_sha256_crypto(cert_crypto)
+            is_self_issued = cert_crypto.subject == cert_crypto.issuer
+
+            if is_self_issued:
+                if fp not in operational_trust.root_fps:
+                    raise ValueError("{0} is not an approved Root CA in operational_trust_file.".format(label))
+                _verify_self_signed_root(cert_ossl, cert_crypto, chain_path, idx, verify_time=verify_time)
+                if fp not in seen_fps:
+                    bundle_roots.append(cert_ossl)
+            else:
+                if fp not in operational_trust.issuing_ca_fps:
+                    raise ValueError("{0} is not an authorized Issuing CA in operational_trust_file.".format(label))
+                if fp not in seen_fps:
+                    bundle_intermediates.append(cert_ossl)
+                    bundle_intermediate_meta.append((chain_path, cert_ossl, cert_crypto))
+
+            if fp not in seen_fps:
+                seen_fps.add(fp)
+                ordered_pems.append(block.strip() + "\n")
+
+    if not bundle_roots:
+        raise ValueError(
+            "/cacerts response bundle must include at least one approved Operational Root CA in ca_cert_chain_list."
+        )
+
+    now_utc = verify_time or _utc_now()
+    for src_path, int_ossl, int_crypto in bundle_intermediate_meta:
+        other_ints = [c for c in bundle_intermediates if c is not int_ossl]
+        try:
+            _verify_ca_against_roots(int_ossl, bundle_roots, other_ints, verify_time=now_utc)
+        except crypto.X509StoreContextError as err:
+            raise ValueError(
+                "CA certificate '{0}' from {1} failed chain validation within /cacerts response bundle: {2}".format(
+                    int_crypto.subject.rfc4514_string(), src_path, err
+                )
+            ) from err
+
+    if logger:
+        logger.info(
+            "Validated /cacerts response bundle (%d root(s), %d issuing/intermediate CA(s))",
+            len(bundle_roots),
+            len(bundle_intermediates),
+        )
+    return "".join(ordered_pems)
 
 
 def _load_csr(csr_data):

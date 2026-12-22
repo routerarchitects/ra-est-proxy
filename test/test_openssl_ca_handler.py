@@ -22,6 +22,7 @@ class TestACMEHandler(unittest.TestCase):
         logging.basicConfig(level=logging.CRITICAL)
         self.logger = logging.getLogger('test_est')
         self.cahandler = CAhandler(False, self.logger)
+        self.cahandler.strict_mtls = False
         self.dir_path = os.path.dirname(os.path.realpath(__file__))
 
     def test_001_default(self):

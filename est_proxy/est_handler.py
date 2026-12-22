@@ -21,6 +21,10 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
     strict_mtls = True
     birth_trust = None
     operational_trust = None
+    validated_cacerts_pem = None
+    validated_signing_ca = None
+    validated_signing_key = None
+    validated_cahandler_cfg = None
     protocol_version = "HTTP/1.1"
     server_version = 'est_proxy'
     sys_version = __version__
@@ -48,13 +52,21 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
                 self.strict_mtls = bool(server.strict_mtls)
             self.birth_trust = getattr(server, 'birth_trust', None)
             self.operational_trust = getattr(server, 'operational_trust', None)
+            self.validated_cacerts_pem = getattr(server, 'validated_cacerts_pem', None)
+            self.validated_signing_ca = getattr(server, 'validated_signing_ca', None)
+            self.validated_signing_key = getattr(server, 'validated_signing_key', None)
+            self.validated_cahandler_cfg = getattr(server, 'validated_cahandler_cfg', None)
             server_cahandler = getattr(server, 'cahandler', None)
             if self.strict_mtls and server_cahandler is not None:
                 self.cahandler = server_cahandler
         except BaseException:
             pass
         if not self.openssl_bin or not self.cahandler:
-            self._config_load()
+            try:
+                self._config_load()
+            except BaseException as err_:
+                self.logger.error('ESTSrvHandler.__init__ config_load failed: {0}'.format(err_))
+                self.cahandler = None
         try:
             super().__init__(*args, **kwargs)
         except BaseException as err_:
@@ -63,15 +75,34 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
     def _cacerts_get(self):
         """ get ca certificates """
         self.logger.debug('ESTSrvHandler._cacerts_get()')
-        with self.cahandler(self.cfg_file, self.logger) as ca_handler:
-            # get ca_certs
-            ca_certs = ca_handler.ca_certs_get()
-            # convert pem to pkcs#7
-            if ca_certs:
-                ca_pkcs7 = self._pkcs7_convert(ca_certs)
+        ca_pkcs7 = None
+        try:
+            ca_handler = self.cahandler(self.cfg_file, self.logger)
+            if self.strict_mtls:
+                ca_handler.strict_mtls = True
+                if self.operational_trust is not None:
+                    ca_handler.operational_trust = self.operational_trust
+                if self.validated_cacerts_pem is not None:
+                    ca_handler.validated_cacerts_pem = self.validated_cacerts_pem
+                if self.validated_signing_ca is not None:
+                    ca_handler.validated_signing_ca = self.validated_signing_ca
+                if self.validated_signing_key is not None:
+                    ca_handler.validated_signing_key = self.validated_signing_key
+                if self.validated_cahandler_cfg is not None:
+                    ca_handler.validated_cahandler_cfg = self.validated_cahandler_cfg
             else:
-                self.logger.error('ESTSrvHandler._cacerts_get(): no cacerts returned from handler')
-                ca_pkcs7 = None
+                ca_handler.strict_mtls = False
+            with ca_handler:
+                # get ca_certs
+                ca_certs = ca_handler.ca_certs_get()
+                # convert pem to pkcs#7
+                if ca_certs:
+                    ca_pkcs7 = self._pkcs7_convert(ca_certs)
+                else:
+                    self.logger.error('ESTSrvHandler._cacerts_get(): no cacerts returned from handler')
+        except BaseException as err_:
+            self.logger.error('ESTSrvHandler._cacerts_get() failed: %s', err_)
+            ca_pkcs7 = None
         self.logger.debug('ESTSrvHandler._cacerts_get() ended with: {0}'.format(bool(ca_pkcs7)))
         return ca_pkcs7
 
@@ -154,15 +185,35 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
         self.logger.debug('ESTSrvHandler._cert_enroll()')
         cert_pkcs7 = None
         if csr:
-            with self.cahandler(self.cfg_file, self.logger) as ca_handler:
-                # get certs
-                (error, cert, _poll_identifier) = ca_handler.enroll(csr)
-                if not error and cert:
-                    cert_pkcs7 = self._pkcs7_convert(cert, pkcs7_clean=True)
+            try:
+                ca_handler = self.cahandler(self.cfg_file, self.logger)
+                if self.strict_mtls:
+                    ca_handler.strict_mtls = True
+                    if self.operational_trust is not None:
+                        ca_handler.operational_trust = self.operational_trust
+                    if self.validated_cacerts_pem is not None:
+                        ca_handler.validated_cacerts_pem = self.validated_cacerts_pem
+                    if self.validated_signing_ca is not None:
+                        ca_handler.validated_signing_ca = self.validated_signing_ca
+                    if self.validated_signing_key is not None:
+                        ca_handler.validated_signing_key = self.validated_signing_key
+                    if self.validated_cahandler_cfg is not None:
+                        ca_handler.validated_cahandler_cfg = self.validated_cahandler_cfg
                 else:
-                    if not cert:
-                        error = 'No error but no cert returned'
-                    self.logger.error('ESTSrvHandler._cert_enroll(): {0}'.format(error))
+                    ca_handler.strict_mtls = False
+                with ca_handler:
+                    # get certs
+                    (error, cert, _poll_identifier) = ca_handler.enroll(csr)
+                    if not error and cert:
+                        cert_pkcs7 = self._pkcs7_convert(cert, pkcs7_clean=True)
+                    else:
+                        if not cert:
+                            error = error or 'No error but no cert returned'
+                        self.logger.error('ESTSrvHandler._cert_enroll(): {0}'.format(error))
+            except BaseException as err_:
+                error = str(err_)
+                cert_pkcs7 = None
+                self.logger.error('ESTSrvHandler._cert_enroll() failed: {0}'.format(error))
 
         else:
             error = 'no CSR submittted'
