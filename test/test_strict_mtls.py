@@ -2910,6 +2910,94 @@ class StrictMTLSTestCases(unittest.TestCase):
         )
         self.assertEqual(len(pruned_chain), 3)
 
+    def test_28_pkcs7_conversion_failures_return_500_and_cleanup_tmpfiles(self):
+        """PKCS#7 conversion failures (nonzero exit, exception, missing/empty/malformed output) return HTTP 500 and clean temp files."""
+        cfg = self._write_cfg("true", self.birth_trust_path, self.op_trust_path, with_openssl_ca=True)
+        srv, _ = self._start_server(cfg, handler_cls=ESTSrvHandler)
+        try:
+            port = srv.server_address[1]
+            csr = _make_csr_b64("AP-SERIAL-001", self.dev_rekey)
+
+            def _assert_all_endpoints_500(mock_call_fn):
+                created_tmpfiles = []
+                orig_ntf = tempfile.NamedTemporaryFile
+
+                def _tracking_ntf(*args, **kwargs):
+                    fobj = orig_ntf(*args, **kwargs)
+                    created_tmpfiles.append(fobj.name)
+                    return fobj
+
+                with patch("est_proxy.est_handler.tempfile.NamedTemporaryFile", side_effect=_tracking_ntf), \
+                     patch("est_proxy.est_handler.subprocess.call", side_effect=mock_call_fn):
+                    c1, b1 = self._https_request(port, "POST", "/.well-known/est/simpleenroll", self.birth_leaf1, self.dev_key_path, csr)
+                    self.assertEqual(c1, 500)
+                    self.assertEqual(b1, "")
+
+                    c2, b2 = self._https_request(port, "POST", "/.well-known/est/simplereenroll", self.op_leaf1, self.dev_key_path, csr)
+                    self.assertEqual(c2, 500)
+                    self.assertEqual(b2, "")
+
+                    c3, b3 = self._https_request(port, "GET", "/.well-known/est/cacerts", self.op_leaf1, self.dev_key_path)
+                    self.assertEqual(c3, 500)
+                    self.assertEqual(b3, "")
+
+                self.assertGreaterEqual(len(created_tmpfiles), 3)
+                for path in created_tmpfiles:
+                    self.assertFalse(os.path.exists(path), "Temp file leaked: {0}".format(path))
+
+            # 1. Nonzero OpenSSL exit status
+            with self.assertLogs(srv.logger, level="ERROR") as err_logs:
+                _assert_all_endpoints_500(lambda cmd: 1)
+            self.assertTrue(any("PKCS#7 conversion failed after certificate issuance" in m for m in err_logs.output))
+
+            # 2. Execution exception
+            def _raise_exec(cmd):
+                raise OSError("openssl binary failed")
+            _assert_all_endpoints_500(_raise_exec)
+
+            # 3. Missing PKCS#7 output file
+            def _missing_out(cmd):
+                out_idx = cmd.index("-out") + 1
+                if os.path.exists(cmd[out_idx]):
+                    os.remove(cmd[out_idx])
+                return 0
+            _assert_all_endpoints_500(_missing_out)
+
+            # 4. Empty PKCS#7 output file
+            def _empty_out(cmd):
+                out_idx = cmd.index("-out") + 1
+                with open(cmd[out_idx], "w", encoding="utf-8") as f:
+                    f.write("   \n")
+                return 0
+            _assert_all_endpoints_500(_empty_out)
+
+            # 5. Malformed PKCS#7 output (wrapped PEM)
+            def _malformed_out(cmd):
+                out_idx = cmd.index("-out") + 1
+                with open(cmd[out_idx], "w", encoding="utf-8") as f:
+                    f.write("-----BEGIN PKCS7-----\nnot-valid-base64!!\n-----END PKCS7-----\n")
+                return 0
+            _assert_all_endpoints_500(_malformed_out)
+
+            # 6. Malformed unwrapped output (no PEM markers, non-base64 / non-PKCS7)
+            def _malformed_unwrapped_out(cmd):
+                out_idx = cmd.index("-out") + 1
+                with open(cmd[out_idx], "w", encoding="utf-8") as f:
+                    f.write("pkcs7_struc_not_valid_base64")
+                return 0
+            _assert_all_endpoints_500(_malformed_unwrapped_out)
+
+            # 7. Valid base64 but not a valid PKCS#7 certificate payload
+            def _non_pkcs7_b64_out(cmd):
+                out_idx = cmd.index("-out") + 1
+                with open(cmd[out_idx], "w", encoding="utf-8") as f:
+                    f.write(base64.b64encode(b"not-a-pkcs7-der-structure").decode("ascii"))
+                return 0
+            _assert_all_endpoints_500(_non_pkcs7_b64_out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

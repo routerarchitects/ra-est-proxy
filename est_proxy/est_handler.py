@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """ http based est protocol handler """
+import base64
 import os
 import tempfile
 import subprocess
 import importlib
 from http.server import BaseHTTPRequestHandler
+from cryptography.hazmat.primitives.serialization import pkcs7
 # pylint: disable=E0401
 from est_proxy.helper import config_load, ca_handler_get, logger_setup # ,b64_encode, cert_san_get, cert_extensions_get, cert_eku_get
 from est_proxy.mtls import verify_client_cert_chain, validate_csr_and_identity
@@ -98,6 +100,8 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
                 # convert pem to pkcs#7
                 if ca_certs:
                     ca_pkcs7 = self._pkcs7_convert(ca_certs)
+                    if not ca_pkcs7:
+                        self.logger.error('ESTSrvHandler._cacerts_get(): PKCS#7 conversion failed for CA certificates')
                 else:
                     self.logger.error('ESTSrvHandler._cacerts_get(): no cacerts returned from handler')
         except BaseException as err_:
@@ -206,6 +210,12 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
                     (error, cert, _poll_identifier) = ca_handler.enroll(csr)
                     if not error and cert:
                         cert_pkcs7 = self._pkcs7_convert(cert, pkcs7_clean=True)
+                        if not cert_pkcs7:
+                            error = 'PKCS#7 conversion failed'
+                            cert_pkcs7 = None
+                            self.logger.error(
+                                'ESTSrvHandler._cert_enroll(): PKCS#7 conversion failed after certificate issuance; returning server error'
+                            )
                     else:
                         if not cert:
                             error = error or 'No error but no cert returned'
@@ -219,7 +229,7 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
             error = 'no CSR submittted'
             self.logger.error('ESTSrvHandler._cert_enroll(): no csr submitted')
 
-        self.logger.debug('ESTSrvHandler._cacerts_get() ended with: {0}'.format(bool(cert_pkcs7)))
+        self.logger.debug('ESTSrvHandler._cert_enroll() ended with: {0}'.format(bool(cert_pkcs7)))
         return (error, cert_pkcs7)
 
     def _config_load(self):
@@ -289,28 +299,50 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
             # split pem-chain into certs
             ca_list = self._cacerts_split(ca_certs)
             # dump certs into temporary files
-            file_names = self._cacerts_dump(ca_list)
+            file_names = self._cacerts_dump(ca_list) or []
+            pkcs7_file = None
 
-            if self.openssl_bin and file_names:
-                fso = tempfile.NamedTemporaryFile(mode='w+', delete=False)
-                pkcs7_file = fso.name
-                fso.close()
+            try:
+                if self.openssl_bin and file_names:
+                    fso = tempfile.NamedTemporaryFile(mode='w+', delete=False)
+                    pkcs7_file = fso.name
+                    fso.close()
 
-                # create command-line to convert
-                openssl_cmd = self._opensslcmd_build(file_names, pkcs7_file)
+                    # create command-line to convert
+                    openssl_cmd = self._opensslcmd_build(file_names, pkcs7_file)
 
-                # run command and capture return code
-                rcode = subprocess.call(openssl_cmd)
-                if rcode == 0:
-                    with open(pkcs7_file, 'r', encoding='utf-8') as fso:
-                        pkcs7_struc = fso.read()
-
-                if pkcs7_struc and pkcs7_clean:
-                    pkcs7_struc = self._pkcs7_clean(pkcs7_struc)
-
-                # add outfile to list and delete all files
-                file_names.append(pkcs7_file)
-                self._tmpfiles_clean(file_names)
+                    # run command and capture return code
+                    rcode = subprocess.call(openssl_cmd)
+                    if rcode != 0:
+                        self.logger.error('ESTSrvHandler._pkcs7_convert(): openssl exited with status {0}'.format(rcode))
+                    else:
+                        with open(pkcs7_file, 'r', encoding='utf-8') as fso:
+                            raw_pkcs7 = fso.read()
+                        if not raw_pkcs7 or not raw_pkcs7.strip():
+                            self.logger.error('ESTSrvHandler._pkcs7_convert(): empty PKCS#7 output')
+                        elif ('-----BEGIN' in raw_pkcs7 or '-----END' in raw_pkcs7) and (
+                            '-----BEGIN PKCS7-----' not in raw_pkcs7 or '-----END PKCS7-----' not in raw_pkcs7
+                        ):
+                            self.logger.error('ESTSrvHandler._pkcs7_convert(): malformed PKCS#7 PEM markers')
+                        else:
+                            cleaned = self._pkcs7_clean(raw_pkcs7)
+                            try:
+                                der_bytes = base64.b64decode(''.join(cleaned.split()), validate=True)
+                                certs = pkcs7.load_der_pkcs7_certificates(der_bytes)
+                                if not certs:
+                                    self.logger.error('ESTSrvHandler._pkcs7_convert(): PKCS#7 output contains no certificates')
+                                else:
+                                    pkcs7_struc = cleaned if pkcs7_clean else raw_pkcs7
+                            except Exception as err_:
+                                self.logger.error('ESTSrvHandler._pkcs7_convert(): malformed PKCS#7 payload: {0}'.format(err_))
+            except BaseException as err_:
+                self.logger.error('ESTSrvHandler._pkcs7_convert() failed: {0}'.format(err_))
+                pkcs7_struc = None
+            finally:
+                if pkcs7_file:
+                    file_names.append(pkcs7_file)
+                if file_names:
+                    self._tmpfiles_clean(file_names)
 
         return pkcs7_struc
 
@@ -417,7 +449,7 @@ class ESTSrvHandler(BaseHTTPRequestHandler):
                         return (code, content_type, content_length, encoding, content)
                 # enroll certificate
                 (error, cert) = self._cert_enroll(data)
-                if not error:
+                if not error and cert:
                     code = 200
                     content_type = 'application/pkcs7-mime; smime-type=certs-only'
                     content = cert

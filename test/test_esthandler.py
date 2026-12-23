@@ -2,14 +2,25 @@
 # -*- coding: utf-8 -*-
 """ unittests for esthandler """
 # pylint: disable= C0415, E0401, R0904, W0201, W0212
+import base64
+import os
 import unittest
 import sys
 import importlib
 import io
 from unittest.mock import patch, Mock, mock_open
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.serialization import pkcs7
 
 sys.path.insert(0, '.')
 sys.path.insert(1, '..')
+
+with open(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'ca', 'root-ca-cert.pem'), 'rb') as _fso:
+    _SAMPLE_CERT = x509.load_pem_x509_certificate(_fso.read())
+_VALID_PKCS7_B64 = base64.b64encode(
+    pkcs7.serialize_certificates([_SAMPLE_CERT], serialization.Encoding.DER)
+).decode('ascii')
 
 class EsthanderTestCases(unittest.TestCase):
     """ test class for cgi_handler """
@@ -169,7 +180,7 @@ foo
     @patch('est_proxy.est_handler.ESTSrvHandler._tmpfiles_clean')
     @patch('est_proxy.est_handler.ESTSrvHandler._cacerts_dump')
     @patch('est_proxy.est_handler.ESTSrvHandler._cacerts_split')
-    @patch('builtins.open', mock_open(read_data="pkcs7_struc"))
+    @patch('builtins.open', mock_open(read_data=_VALID_PKCS7_B64))
     @patch('subprocess.call')
     def test_020__pkcs7_convert(self, mock_call, mock_split, mock_dmp, mock_clean):
         """ _pkcs7_convert() all ok """
@@ -178,10 +189,10 @@ foo
         mock_split.return_value = ['foo', 'bar']
         mock_dmp.return_value = ['foo_name', 'bar_name']
         mock_clean.return_value = 0
-        self.assertEqual('pkcs7_struc', self.esthandler._pkcs7_convert('cacertss'))
+        self.assertEqual(_VALID_PKCS7_B64, self.esthandler._pkcs7_convert('cacertss'))
 
     @patch('tempfile.NamedTemporaryFile')
-    @patch('builtins.open', mock_open(read_data="pkcs7_struc"))
+    @patch('builtins.open', mock_open(read_data=_VALID_PKCS7_B64))
     @patch('est_proxy.est_handler.ESTSrvHandler._tmpfiles_clean')
     @patch('est_proxy.est_handler.ESTSrvHandler._cacerts_dump')
     @patch('est_proxy.est_handler.ESTSrvHandler._cacerts_split')
@@ -196,7 +207,7 @@ foo
         mock_split.return_value = ['foo', 'bar']
         mock_dmp.return_value = ['foo_name', 'bar_name']
         mock_clean.return_value = 0
-        self.assertEqual('pkcs7_struc', self.esthandler._pkcs7_convert('cacertss'))
+        self.assertEqual(_VALID_PKCS7_B64, self.esthandler._pkcs7_convert('cacertss'))
 
     def test_022__pkcs7_convert(self):
         """ _pkcs7_convert() all no cacerts """
