@@ -23,9 +23,21 @@ Derivative of [grindsa/est_proxy](https://github.com/grindsa/est_proxy) (GPLv3).
 - return the CA/issuer chain (`cacerts`)
 - enroll (`simpleenroll`) and re-enroll (`simplereenroll`) device certificates
 
+Strict mTLS client certificate validation is **enabled by default** (`strict_mtls = true`). Birth and operational trust bundles may contain either separate or shared CA hierarchies:
+
+| Endpoint | Required trust bundle | Typical client certificate |
+|---|---|---|
+| `/simpleenroll` | `birth-trust.pem` | Birth certificate (`cert.pem`) |
+| `/simplereenroll` | `operational-trust.pem` | Operational certificate (`operational.pem`) |
+| `/cacerts` | `operational-trust.pem` | Operational certificate (`operational.pem`) |
+
+Each endpoint validates the client certificate against its configured trust bundle; a certificate trusted by both bundles is valid for all endpoints. Use separate CAs in each bundle if Birth and Operational roles must be isolated. Server TLS trust (`est-srv.crt.pem` / `insta.pem`) is independent of client trust.
+
+Existing APs continue using `key.pem` and `insta.pem` without firmware changes.
+
 You will:
 1) Build/run the proxy via Docker, and
-2) Prepare **server** cert/key and **issuer/CA** materials for signing device certificates.
+2) Prepare **server** cert/key, **client trust bundles**, and **issuer/CA** materials for signing device certificates.
 
 ---
 
@@ -55,9 +67,17 @@ For the est_proxy (server), it expects the following files:
 ```
 examples/Docker/data/certs/
 ├── est-srv.crt.pem
-└── est-srv.key.pem
+├── est-srv.key.pem
+├── birth-trust.pem
+└── operational-trust.pem
 ```
- **If these files are missing (or during the first run), create them using the gen_device_birth_certs module — or use your own birth and server certificates and skip the certificate generation steps.**
+`birth-trust.pem` and `operational-trust.pem` must contain the authorized Root and Issuing CA certificates only (no private keys):
+```bash
+mkdir -p examples/Docker/data/certs/
+cat birth-issuer-cert.pem birth-root-cert.pem > examples/Docker/data/certs/birth-trust.pem
+cat operational-issuer-cert.pem operational-root-cert.pem > examples/Docker/data/certs/operational-trust.pem
+```
+ **If the server TLS files are missing (or during the first run), create them using the `gen_device_birth_certs` module — or use your own birth and server certificates and skip the certificate generation steps.** (Note: `gen_device_birth_certs` uses a Root CA-only hierarchy, which requires a Root + Issuing CA setup for strict mode or explicit `strict_mtls = false` for local testing.)
 
 1. Follow `gen_device_birth_certs/README.md` to generate a **est client and server certificate** and key.
 2. Then copy them to the expected paths:
@@ -70,7 +90,7 @@ cp gen_device_birth_certs/certs/server/server.key    examples/Docker/data/certs/
 ```
 
 ### Copy the Issuer and Root CA certificate files needed for generating device operational certificates:
-#### Note: If the certificates are generated using only the Root CA (without an Issuer), do not include any Issuer-related files or references in the est_proxy.cfg file.
+#### Note: Strict mode requires an Issuing CA authorized by `operational-trust.pem` and a matching signing key (`issuing_ca_key`). Direct Root CA signing is only supported in explicit legacy mode (`strict_mtls = false`).
 
 Place them under:
 ```bash
@@ -108,6 +128,12 @@ address = 0.0.0.0
 port = 17443
 key_file  = /usr/local/est_proxy/data/certs/est-srv.key.pem
 cert_file = /usr/local/est_proxy/data/certs/est-srv.crt.pem
+strict_mtls = true
+birth_trust_file = /usr/local/est_proxy/data/certs/birth-trust.pem
+operational_trust_file = /usr/local/est_proxy/data/certs/operational-trust.pem
+# Optional CRL files for revocation checking
+# birth_crl_file = /usr/local/est_proxy/data/openssl-ca/birth-crl.pem
+# operational_crl_file = /usr/local/est_proxy/data/openssl-ca/issuer-crl.pem
 
 [main]
 ca_handler = openssl
@@ -126,17 +152,19 @@ issuing_ca_crl   = /usr/local/est_proxy/data/openssl-ca/issuer-crl.pem
 cert_validity_days = 365
 cert_save_path     = /usr/local/est_proxy/data/openssl/certs
 
-# If certificates are generated using only the Root CA, leave this field empty.
+# If certificates are generated using only the Root CA (legacy mode only), leave this field empty.
 ca_cert_chain_list = ["/usr/local/est_proxy/data/openssl-ca/cacert.pem"]
 
 # OpenSSL issuer profile (extensions)
-# If certificates are generated using only the Root CA, use ca.cnf file here
+# Must enforce CA:FALSE, digitalSignature (no keyCertSign/cRLSign), clientAuth EKU, SKI, and AKI
 openssl_conf = /usr/local/est_proxy/data/openssl-ca/issuer.cnf
 
 whitelist = []
 blacklist = []
 save_cert_as_hex = true
 ```
+
+> Strict mTLS is enabled by default even when `strict_mtls` is omitted, and validates `birth_trust_file`, `operational_trust_file`, `issuing_ca_cert`, `issuing_ca_key`, and `ca_cert_chain_list` at startup (retaining the validated `/cacerts` bundle in memory). Issued operational certificate lifetimes are capped at the earliest `notAfter` in the verified signing CA hierarchy (with 30-day expiry warnings), and issuance fails if the signing hierarchy is expired or invalid. Stop `est-proxy` before replacing signing CA, key, chain, or trust bundle files, and restart after CRL updates. See [`docs/est_proxy.cfg.md`](docs/est_proxy.cfg.md) for full configuration and migration details.
 
 ---
 
@@ -160,12 +188,19 @@ docker ps
 docker logs -f est-proxy
 ```
 
-Quick endpoint probe to verify the EST service is running correctly:
+Successful verification (`EST_HOSTNAME` must match the server TLS certificate; expected result: HTTP `200 OK` with a base64-encoded PKCS#7 response):
+```bash
+curl -v \
+    --cert operational.pem \
+    --key key.pem \
+    --cacert insta.pem \
+    "https://${EST_HOSTNAME}:8001/.well-known/est/cacerts"
+```
+
+Negative test without a client certificate (expected result: TLS authentication failure in strict mode):
 ```bash
 curl -vk https://localhost:8001/.well-known/est/cacerts
 ```
-
-You should see a successful HTTPS response with a PKCS#7 payload.
 
 ---
 
@@ -190,7 +225,9 @@ est-proxy-server/
 ├── data
 │   ├── certs
 │   │   ├── est-srv.crt.pem
-│   │   └── est-srv.key.pem
+│   │   ├── est-srv.key.pem
+│   │   ├── birth-trust.pem
+│   │   └── operational-trust.pem
 │   ├── est_proxy.cfg
 │   ├── openssl
 │   │   └── certs
@@ -233,10 +270,17 @@ docker compose up -d
 docker ps
 docker logs -f est-proxy
 
-# Local probe from the server to verify the EST service is running correctly:
+# Authenticated verification (EST_HOSTNAME must match the server TLS certificate; expected: HTTP 200 OK with base64-encoded PKCS#7 response):
+curl -v \
+    --cert operational.pem \
+    --key key.pem \
+    --cacert insta.pem \
+    "https://${EST_HOSTNAME}:8001/.well-known/est/cacerts"
+
+# Negative test without client certificate (local probe from the server):
 curl -vk https://127.0.0.1:8001/.well-known/est/cacerts
 
-# Remote probe from your workstation:
+# Negative test without client certificate (remote probe from your workstation):
 curl -vk https://<REMOTE_HOST>:8001/.well-known/est/cacerts
 ```
 
@@ -251,6 +295,8 @@ curl -vk https://<REMOTE_HOST>:8001/.well-known/est/cacerts
   Check paths in `est_proxy.cfg` (`issuing_ca_*`, `openssl_conf`) and that `issuer-crl.pem` exists (can be empty file if CRL not used).
 - **Permission errors**
   Verify mounted paths and file permissions: Docker must read the certs/keys inside the container.
+- **Strict mTLS startup / auth errors**
+  Verify `birth-trust.pem` and `operational-trust.pem` exist and contain valid Root + Issuing CAs (no private keys), `issuing_ca_cert` matches `issuing_ca_key` and is in `operational-trust.pem`, and the client certificate chains to the trust bundle required by that endpoint (`/simpleenroll` -> `birth-trust.pem`; `/simplereenroll` and `/cacerts` -> `operational-trust.pem`). If using shared CAs across both bundles, ensure CRL revocations are applied consistently to both bundles when revoking access across all endpoints.
 - **Wrong port**
   Confirm `ports: "8001:17443"` and that you’re curling `https://<host>:8001/`.
 
