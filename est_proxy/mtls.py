@@ -37,6 +37,13 @@ _PEM_CRL_RE = re.compile(
 _ALLOWED_CSR_EXTENSION_OIDS = frozenset({ExtensionOID.SUBJECT_ALTERNATIVE_NAME})
 _ALLOWED_CSR_EXTENSION_SHORT_NAMES = frozenset({"subjectAltName"})
 DEFAULT_CA_EXPIRY_WARNING_DAYS = 30
+DEFAULT_MAX_CA_PATH_DEPTH = 16
+DEFAULT_MAX_CA_PATH_STEPS = 256
+DEFAULT_MAX_CA_PATH_ATTEMPTS = 64
+
+
+class _CAPathBudgetExceededError(ValueError):
+    """Raised when alternate CA path exploration exceeds the configured budget."""
 
 
 def _utc_now():
@@ -122,26 +129,162 @@ def _check_leaf_issuance_pathlen(verified_chain):
             pass
 
 
-def _verify_ca_against_roots(ca_ossl, roots, other_intermediates, verify_time=None, for_leaf_issuance=False):
-    """Verify an intermediate/signing CA chains to at least one approved Root CA and return the chain."""
-    root_stores = [_build_x509_store(roots, ssl_client_purpose=False, verify_time=verify_time)]
-    if len(roots) > 1:
-        root_stores.extend(
-            _build_x509_store([r], ssl_client_purpose=False, verify_time=verify_time) for r in roots
-        )
+def _ca_allows_depth(cert_ossl, required_sub_cas):
+    """Return True if cert_ossl's BasicConstraints pathLenConstraint allows required_sub_cas below it."""
+    try:
+        bc = cert_ossl.to_cryptography().extensions.get_extension_for_oid(ExtensionOID.BASIC_CONSTRAINTS).value
+        if bc.ca and bc.path_length is not None and bc.path_length < required_sub_cas:
+            return False
+    except x509.ExtensionNotFound:
+        pass
+    return True
 
+
+def _ca_is_time_valid(cert_ossl, now_utc):
+    """Return True if cert_ossl is within its validity interval at now_utc."""
+    cert_crypto = cert_ossl.to_cryptography()
+    return _cert_not_before_utc(cert_crypto) <= now_utc < _cert_not_after_utc(cert_crypto)
+
+
+def _iter_candidate_ca_paths(
+    start_cert,
+    intermediates,
+    roots,
+    max_depth=DEFAULT_MAX_CA_PATH_DEPTH,
+    max_steps=DEFAULT_MAX_CA_PATH_STEPS,
+    verify_time=None,
+    for_leaf_issuance=False,
+    allowed_first_fps=None,
+):
+    """Yield cycle-safe, pruned (candidate_intermediates, root_cert) pairs within a bounded step budget."""
+    now_utc = verify_time or _utc_now()
+    ints_by_subj = {}
+    ints_by_issuer = {}
+    seen_int_fps = set()
+    for cert in intermediates or ():
+        fp = _cert_sha256_openssl(cert)
+        if fp in seen_int_fps or not _ca_is_time_valid(cert, now_utc):
+            continue
+        seen_int_fps.add(fp)
+        subj_der = cert.get_subject().der()
+        iss_der = cert.get_issuer().der()
+        ints_by_subj.setdefault(subj_der, []).append((cert, fp))
+        ints_by_issuer.setdefault(iss_der, set()).add(subj_der)
+
+    roots_by_subj = {}
+    seen_root_fps = set()
+    for root in roots or ():
+        fp = _cert_sha256_openssl(root)
+        if fp in seen_root_fps or not _ca_is_time_valid(root, now_utc):
+            continue
+        seen_root_fps.add(fp)
+        roots_by_subj.setdefault(root.get_subject().der(), []).append(root)
+
+    # Reverse reachability from roots to prune dead-end intermediate subjects early
+    reachable_subjs = set(roots_by_subj.keys())
+    queue = list(reachable_subjs)
+    while queue:
+        curr_subj = queue.pop()
+        for child_subj in ints_by_issuer.get(curr_subj, ()):
+            if child_subj not in reachable_subjs:
+                reachable_subjs.add(child_subj)
+                queue.append(child_subj)
+
+    start_fp = _cert_sha256_openssl(start_cert)
+    depth_offset = 1 if for_leaf_issuance else 0
+    steps = [0]
+
+    def _walk(curr_cert, path_ints, visited_fps):
+        issuer_der = curr_cert.get_issuer().der()
+        if issuer_der not in reachable_subjs:
+            return
+        req_sub_cas = len(path_ints) + depth_offset
+        if allowed_first_fps is None or len(path_ints) >= 1:
+            for root_cand in roots_by_subj.get(issuer_der, ()):
+                steps[0] += 1
+                if steps[0] > max_steps:
+                    raise _CAPathBudgetExceededError(
+                        "CA path exploration exceeded maximum traversal budget ({0} steps).".format(max_steps)
+                    )
+                if _ca_allows_depth(root_cand, req_sub_cas):
+                    yield (path_ints, root_cand)
+        if len(path_ints) >= max_depth:
+            return
+        for next_int, next_fp in ints_by_subj.get(issuer_der, ()):
+            steps[0] += 1
+            if steps[0] > max_steps:
+                raise _CAPathBudgetExceededError(
+                    "CA path exploration exceeded maximum traversal budget ({0} steps).".format(max_steps)
+                )
+            if next_fp in visited_fps:
+                continue
+            if allowed_first_fps is not None and not path_ints and next_fp not in allowed_first_fps:
+                continue
+            if not _ca_allows_depth(next_int, req_sub_cas):
+                continue
+            yield from _walk(next_int, path_ints + [next_int], visited_fps | {next_fp})
+
+    yield from _walk(start_cert, [], {start_fp})
+
+
+def _verify_ca_against_roots(
+    ca_ossl,
+    roots,
+    other_intermediates,
+    verify_time=None,
+    for_leaf_issuance=False,
+    logger=None,
+    max_steps=DEFAULT_MAX_CA_PATH_STEPS,
+    max_attempts=DEFAULT_MAX_CA_PATH_ATTEMPTS,
+):
+    """Verify an intermediate/signing CA chains to at least one approved Root CA and return the chain."""
+    other_list = list(other_intermediates or [])
     last_err = None
-    for r_store in root_stores:
-        try:
-            ctx = crypto.X509StoreContext(r_store, ca_ossl, chain=other_intermediates)
-            ctx.verify_certificate()
-            verified_chain = ctx.get_verified_chain()
-            if for_leaf_issuance:
-                _check_leaf_issuance_pathlen(verified_chain)
-            return verified_chain
-        except (crypto.X509StoreContextError, ValueError) as err:
-            if last_err is None:
-                last_err = err
+
+    # Fast path: combined root store and full intermediate list
+    try:
+        fast_store = _build_x509_store(roots, ssl_client_purpose=False, verify_time=verify_time)
+        ctx = crypto.X509StoreContext(fast_store, ca_ossl, chain=other_list)
+        ctx.verify_certificate()
+        verified_chain = ctx.get_verified_chain()
+        if for_leaf_issuance:
+            _check_leaf_issuance_pathlen(verified_chain)
+        return verified_chain
+    except (crypto.X509StoreContextError, ValueError) as err:
+        last_err = err
+
+    # Bounded multi-level alternate path fallback across pruned intermediate/root combinations
+    attempts = 0
+    try:
+        for cand_ints, cand_root in _iter_candidate_ca_paths(
+            ca_ossl,
+            other_list,
+            roots,
+            max_steps=max_steps,
+            verify_time=verify_time,
+            for_leaf_issuance=for_leaf_issuance,
+        ):
+            attempts += 1
+            if attempts > max_attempts:
+                raise _CAPathBudgetExceededError(
+                    "CA path exploration exceeded maximum verification attempts ({0}).".format(max_attempts)
+                )
+            try:
+                r_store = _build_x509_store([cand_root], ssl_client_purpose=False, verify_time=verify_time)
+                ctx = crypto.X509StoreContext(r_store, ca_ossl, chain=cand_ints)
+                ctx.verify_certificate()
+                verified_chain = ctx.get_verified_chain()
+                if for_leaf_issuance:
+                    _check_leaf_issuance_pathlen(verified_chain)
+                return verified_chain
+            except (crypto.X509StoreContextError, ValueError) as err:
+                if last_err is None:
+                    last_err = err
+    except _CAPathBudgetExceededError as budget_err:
+        if logger:
+            logger.warning("CA path selection aborted: %s", budget_err)
+        raise budget_err
+
     raise last_err
 
 
@@ -478,31 +621,41 @@ def verify_client_cert_chain(x509_chain, trust_bundle, logger=None):
     client_intermediates = client_ossl[1:]
     bundle_intermediates = list(trust_bundle.intermediates)
 
-    # Prioritize configured trust-bundle intermediates, then try each authorized issuing CA
-    # individually (excluding same-subject duplicates from shadowing) so alternate valid paths
-    # in multi-level or renewed-CA hierarchies are discovered.
-    candidate_lists = [bundle_intermediates + client_intermediates]
-    for auth_int in bundle_intermediates:
-        other_bundle = [c for c in bundle_intermediates if c is not auth_int]
-        non_shadowing = [
-            c for c in other_bundle + client_intermediates
-            if c.get_subject() != auth_int.get_subject()
-        ]
-        candidate_lists.append([auth_int] + non_shadowing)
-        candidate_lists.append([auth_int] + other_bundle)
-        if client_intermediates:
-            candidate_lists.append([auth_int] + other_bundle + client_intermediates)
+    # Fast path: combined root store with bundle-first intermediates
+    fast_store = _build_x509_store(trust_bundle.roots, trust_bundle.crls)
+    ok, detail = _verify_candidate_chain(
+        fast_store, leaf_ossl, bundle_intermediates + client_intermediates, trust_bundle
+    )
+    if ok:
+        if logger:
+            logger.debug(
+                "Client certificate verified against %s (subject=%s, issuer_fp=%s)",
+                trust_bundle.path,
+                leaf_crypto.subject.rfc4514_string(),
+                detail[:16],
+            )
+        return (True, None)
 
-    # Fast path: combined root store; fallback: per-root stores for multiple equivalent roots
-    stores = [_build_x509_store(trust_bundle.roots, trust_bundle.crls)]
-    if len(trust_bundle.roots) > 1:
-        for root_cert in trust_bundle.roots:
-            stores.append(_build_x509_store([root_cert], trust_bundle.crls))
-
-    primary_err = None
-    for store in stores:
-        for candidates in candidate_lists:
-            ok, detail = _verify_candidate_chain(store, leaf_ossl, candidates, trust_bundle)
+    primary_err = detail
+    # Bounded multi-level alternate path fallback across pruned intermediate/root combinations
+    all_intermediates = bundle_intermediates + client_intermediates
+    attempts = 0
+    try:
+        for cand_ints, cand_root in _iter_candidate_ca_paths(
+            leaf_ossl,
+            all_intermediates,
+            trust_bundle.roots,
+            allowed_first_fps=trust_bundle.issuing_ca_fps,
+        ):
+            attempts += 1
+            if attempts > DEFAULT_MAX_CA_PATH_ATTEMPTS:
+                raise _CAPathBudgetExceededError(
+                    "Client certificate path exploration exceeded maximum verification attempts ({0}).".format(
+                        DEFAULT_MAX_CA_PATH_ATTEMPTS
+                    )
+                )
+            store = _build_x509_store([cand_root], trust_bundle.crls)
+            ok, detail = _verify_candidate_chain(store, leaf_ossl, cand_ints, trust_bundle)
             if ok:
                 if logger:
                     logger.debug(
@@ -514,6 +667,10 @@ def verify_client_cert_chain(x509_chain, trust_bundle, logger=None):
                 return (True, None)
             if primary_err is None:
                 primary_err = detail
+    except _CAPathBudgetExceededError as budget_err:
+        if logger:
+            logger.warning("Client certificate path selection aborted: %s", budget_err)
+        return (False, str(budget_err))
 
     return (False, primary_err or "Certificate chain verification failed.")
 
@@ -629,7 +786,7 @@ def validate_signing_ca_objects(
 
     try:
         verified_chain = _verify_ca_against_roots(
-            ca_ossl, roots_for_verify, ints_for_verify, verify_time=now_utc, for_leaf_issuance=True
+            ca_ossl, roots_for_verify, ints_for_verify, verify_time=now_utc, for_leaf_issuance=True, logger=logger
         )
     except (crypto.X509StoreContextError, ValueError) as err:
         raise ValueError(

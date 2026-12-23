@@ -2506,6 +2506,410 @@ class StrictMTLSTestCases(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_25_alternate_intermediate_shared_spki_pathlen_and_ordering(self):
+        """Alternate same-subject/same-key intermediates with different pathLenConstraint succeed in any ordering and reject invalid-only paths."""
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        ca_ku = x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False,
+            data_encipherment=False, key_agreement=False, key_cert_sign=True,
+            crl_sign=True, encipher_only=False, decipher_only=False,
+        )
+        alt_dir = os.path.join(self.tmpdir.name, "alt_int_pl")
+        os.makedirs(alt_dir, exist_ok=True)
+        save_dir = os.path.join(alt_dir, "issued")
+        os.makedirs(save_dir, exist_ok=True)
+
+        root_key = _gen_key()
+        root_cert = _sign_cert(
+            "AltInt-Root", root_key, _name("AltInt-Root"), root_key,
+            now - datetime.timedelta(days=10), now + datetime.timedelta(days=3650),
+            is_ca=True, key_usage=ca_ku,
+        )
+        parent_key = _gen_key()
+        parent_pl0 = (
+            x509.CertificateBuilder()
+            .subject_name(_name("AltInt-Parent"))
+            .issuer_name(root_cert.subject)
+            .public_key(parent_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=10))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(root_key, hashes.SHA256())
+        )
+        parent_pl1 = (
+            x509.CertificateBuilder()
+            .subject_name(_name("AltInt-Parent"))
+            .issuer_name(root_cert.subject)
+            .public_key(parent_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=10))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(root_key, hashes.SHA256())
+        )
+        child_key = _gen_key()
+        child_signer = _sign_cert(
+            "AltInt-ChildSigner", child_key, parent_pl1.subject, parent_key,
+            now - datetime.timedelta(days=10), now + datetime.timedelta(days=365),
+            is_ca=True, key_usage=ca_ku,
+        )
+        child_cert_path = os.path.join(alt_dir, "child_signer.pem")
+        child_key_path = os.path.join(alt_dir, "child_signer.key.pem")
+        child_crl_path = os.path.join(alt_dir, "child_signer.crl.pem")
+        with open(child_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(child_signer))
+        with open(child_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(child_key))
+        crl_obj = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(child_signer.subject)
+            .last_update(now - datetime.timedelta(days=1))
+            .next_update(now + datetime.timedelta(days=365))
+            .sign(child_key, hashes.SHA256())
+        )
+        with open(child_crl_path, "wb") as f:
+            f.write(crl_obj.public_bytes(serialization.Encoding.PEM))
+
+        # 1. Both orderings ([parent_pl0, parent_pl1] and [parent_pl1, parent_pl0]) succeed
+        for idx, pair in enumerate(((parent_pl0, parent_pl1), (parent_pl1, parent_pl0))):
+            chain_path = os.path.join(alt_dir, "chain_{0}.pem".format(idx))
+            trust_path = os.path.join(alt_dir, "trust_{0}.pem".format(idx))
+            with open(chain_path, "w", encoding="utf-8") as f:
+                f.write(_to_pem(pair[0]) + _to_pem(pair[1]) + _to_pem(root_cert))
+            with open(trust_path, "w", encoding="utf-8") as f:
+                f.write(_to_pem(root_cert) + _to_pem(pair[0]) + _to_pem(pair[1]) + _to_pem(child_signer))
+            cfg = self._write_cfg("true", self.birth_trust_path, trust_path, include_cahandler=False)
+            with open(cfg, "a", encoding="utf-8") as f:
+                f.write(
+                    "[CAhandler]\n"
+                    "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                    "issuing_ca_key = {0}\n"
+                    "issuing_ca_cert = {1}\n"
+                    "issuing_ca_crl = {2}\n"
+                    "ca_cert_chain_list = [\"{3}\"]\n"
+                    "cert_validity_days = 365\n"
+                    "cert_save_path = {4}\n".format(
+                        child_key_path, child_cert_path, child_crl_path, chain_path, save_dir
+                    )
+                )
+            srv, _ = self._start_server(cfg, handler_cls=ESTSrvHandler)
+            try:
+                port = srv.server_address[1]
+                c_enr, b_enr = self._https_request(
+                    port, "POST", "/.well-known/est/simpleenroll",
+                    self.birth_leaf1, self.dev_key_path, _make_csr_b64("AP-SERIAL-001", self.dev_rekey),
+                )
+                self.assertEqual(c_enr, 200)
+                issued = _p7_b64_to_certs(b_enr)[0]
+                self.assertEqual(issued.issuer, child_signer.subject)
+
+                c_reenr, _ = self._https_request(
+                    port, "POST", "/.well-known/est/simplereenroll",
+                    issued, self.rekey_path, _make_csr_b64("AP-SERIAL-001", _gen_key()),
+                )
+                self.assertEqual(c_reenr, 200)
+
+                c_ca, _ = self._https_request(port, "GET", "/.well-known/est/cacerts", issued, self.rekey_path)
+                self.assertEqual(c_ca, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 2. Invalid-path rejection: only parent_pl0 (path_length=0) available -> startup fails
+        invalid_chain = os.path.join(alt_dir, "chain_pl0_only.pem")
+        invalid_trust = os.path.join(alt_dir, "trust_pl0_only.pem")
+        with open(invalid_chain, "w", encoding="utf-8") as f:
+            f.write(_to_pem(parent_pl0) + _to_pem(root_cert))
+        with open(invalid_trust, "w", encoding="utf-8") as f:
+            f.write(_to_pem(root_cert) + _to_pem(parent_pl0) + _to_pem(child_signer))
+        cfg_bad = self._write_cfg("true", self.birth_trust_path, invalid_trust, include_cahandler=False)
+        with open(cfg_bad, "a", encoding="utf-8") as f:
+            f.write(
+                "[CAhandler]\n"
+                "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                "issuing_ca_key = {0}\n"
+                "issuing_ca_cert = {1}\n"
+                "issuing_ca_crl = {2}\n"
+                "ca_cert_chain_list = [\"{3}\"]\n"
+                "cert_validity_days = 365\n"
+                "cert_save_path = {4}\n".format(
+                    child_key_path, child_cert_path, child_crl_path, invalid_chain, save_dir
+                )
+            )
+        with self.assertRaises(ValueError):
+            SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_bad)
+
+    def test_26_multilevel_simultaneous_alternate_intermediates_and_ordering(self):
+        """Simultaneous same-subject/same-key alternatives at multiple intermediate levels succeed in any ordering and reject invalid paths."""
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        ca_ku = x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False,
+            data_encipherment=False, key_agreement=False, key_cert_sign=True,
+            crl_sign=True, encipher_only=False, decipher_only=False,
+        )
+        ml_dir = os.path.join(self.tmpdir.name, "ml_alt")
+        os.makedirs(ml_dir, exist_ok=True)
+        save_dir = os.path.join(ml_dir, "issued")
+        os.makedirs(save_dir, exist_ok=True)
+
+        root_key = _gen_key()
+        root_cert = _sign_cert(
+            "ML-Root", root_key, _name("ML-Root"), root_key,
+            now - datetime.timedelta(days=10), now + datetime.timedelta(days=3650),
+            is_ca=True, key_usage=ca_ku,
+        )
+        gp_key = _gen_key()
+        gp_pl0 = (
+            x509.CertificateBuilder()
+            .subject_name(_name("ML-Grandparent"))
+            .issuer_name(root_cert.subject)
+            .public_key(gp_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=10))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(root_key, hashes.SHA256())
+        )
+        gp_pl2 = (
+            x509.CertificateBuilder()
+            .subject_name(_name("ML-Grandparent"))
+            .issuer_name(root_cert.subject)
+            .public_key(gp_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=10))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=2), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(root_key, hashes.SHA256())
+        )
+        p_key = _gen_key()
+        p_pl0 = (
+            x509.CertificateBuilder()
+            .subject_name(_name("ML-Parent"))
+            .issuer_name(gp_pl2.subject)
+            .public_key(p_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=10))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(gp_key, hashes.SHA256())
+        )
+        p_pl1 = (
+            x509.CertificateBuilder()
+            .subject_name(_name("ML-Parent"))
+            .issuer_name(gp_pl2.subject)
+            .public_key(p_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=10))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=1), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(gp_key, hashes.SHA256())
+        )
+        child_key = _gen_key()
+        child_signer = _sign_cert(
+            "ML-ChildSigner", child_key, p_pl1.subject, p_key,
+            now - datetime.timedelta(days=10), now + datetime.timedelta(days=365),
+            is_ca=True, key_usage=ca_ku,
+        )
+        child_cert_path = os.path.join(ml_dir, "child.pem")
+        child_key_path = os.path.join(ml_dir, "child.key.pem")
+        child_crl_path = os.path.join(ml_dir, "child.crl.pem")
+        with open(child_cert_path, "w", encoding="utf-8") as f:
+            f.write(_to_pem(child_signer))
+        with open(child_key_path, "w", encoding="utf-8") as f:
+            f.write(_key_to_pem(child_key))
+        crl_obj = (
+            x509.CertificateRevocationListBuilder()
+            .issuer_name(child_signer.subject)
+            .last_update(now - datetime.timedelta(days=1))
+            .next_update(now + datetime.timedelta(days=365))
+            .sign(child_key, hashes.SHA256())
+        )
+        with open(child_crl_path, "wb") as f:
+            f.write(crl_obj.public_bytes(serialization.Encoding.PEM))
+
+        # 1. Simultaneous alternatives at both Grandparent and Parent levels in both orderings succeed
+        orderings = [
+            [gp_pl0, gp_pl2, p_pl0, p_pl1],
+            [gp_pl2, gp_pl0, p_pl1, p_pl0],
+        ]
+        for idx, ints in enumerate(orderings):
+            chain_path = os.path.join(ml_dir, "ml_chain_{0}.pem".format(idx))
+            trust_path = os.path.join(ml_dir, "ml_trust_{0}.pem".format(idx))
+            ints_pem = "".join(_to_pem(c) for c in ints)
+            with open(chain_path, "w", encoding="utf-8") as f:
+                f.write(ints_pem + _to_pem(root_cert))
+            with open(trust_path, "w", encoding="utf-8") as f:
+                f.write(_to_pem(root_cert) + ints_pem + _to_pem(child_signer))
+            cfg = self._write_cfg("true", self.birth_trust_path, trust_path, include_cahandler=False)
+            with open(cfg, "a", encoding="utf-8") as f:
+                f.write(
+                    "[CAhandler]\n"
+                    "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                    "issuing_ca_key = {0}\n"
+                    "issuing_ca_cert = {1}\n"
+                    "issuing_ca_crl = {2}\n"
+                    "ca_cert_chain_list = [\"{3}\"]\n"
+                    "cert_validity_days = 365\n"
+                    "cert_save_path = {4}\n".format(
+                        child_key_path, child_cert_path, child_crl_path, chain_path, save_dir
+                    )
+                )
+            srv, _ = self._start_server(cfg, handler_cls=ESTSrvHandler)
+            try:
+                port = srv.server_address[1]
+                c_enr, b_enr = self._https_request(
+                    port, "POST", "/.well-known/est/simpleenroll",
+                    self.birth_leaf1, self.dev_key_path, _make_csr_b64("AP-SERIAL-001", self.dev_rekey),
+                )
+                self.assertEqual(c_enr, 200)
+                issued = _p7_b64_to_certs(b_enr)[0]
+                self.assertEqual(issued.issuer, child_signer.subject)
+
+                c_reenr, _ = self._https_request(
+                    port, "POST", "/.well-known/est/simplereenroll",
+                    issued, self.rekey_path, _make_csr_b64("AP-SERIAL-001", _gen_key()),
+                )
+                self.assertEqual(c_reenr, 200)
+
+                c_ca, _ = self._https_request(port, "GET", "/.well-known/est/cacerts", issued, self.rekey_path)
+                self.assertEqual(c_ca, 200)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        # 2. Invalid-path rejection when either level has only path_length=0
+        for bad_idx, bad_ints in enumerate(([gp_pl0, p_pl1], [gp_pl2, p_pl0])):
+            bad_chain = os.path.join(ml_dir, "bad_chain_{0}.pem".format(bad_idx))
+            bad_trust = os.path.join(ml_dir, "bad_trust_{0}.pem".format(bad_idx))
+            bad_pem = "".join(_to_pem(c) for c in bad_ints)
+            with open(bad_chain, "w", encoding="utf-8") as f:
+                f.write(bad_pem + _to_pem(root_cert))
+            with open(bad_trust, "w", encoding="utf-8") as f:
+                f.write(_to_pem(root_cert) + bad_pem + _to_pem(child_signer))
+            cfg_bad = self._write_cfg("true", self.birth_trust_path, bad_trust, include_cahandler=False)
+            with open(cfg_bad, "a", encoding="utf-8") as f:
+                f.write(
+                    "[CAhandler]\n"
+                    "handler_file = examples.ca_handler.openssl_ca_handler\n"
+                    "issuing_ca_key = {0}\n"
+                    "issuing_ca_cert = {1}\n"
+                    "issuing_ca_crl = {2}\n"
+                    "ca_cert_chain_list = [\"{3}\"]\n"
+                    "cert_validity_days = 365\n"
+                    "cert_save_path = {4}\n".format(
+                        child_key_path, child_cert_path, child_crl_path, bad_chain, save_dir
+                    )
+                )
+            with self.assertRaises(ValueError):
+                SecureServer(("127.0.0.1", 0), ESTSrvHandler, cfg_file=cfg_bad)
+
+    def test_27_bounded_ca_path_exploration_and_budget_fail_closed(self):
+        """CA path exploration enforces step and attempt budgets, prunes impossible paths early, and fails closed with logging."""
+        import logging
+        from est_proxy.mtls import _verify_ca_against_roots, _CAPathBudgetExceededError
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+        ca_ku = x509.KeyUsage(
+            digital_signature=False, content_commitment=False, key_encipherment=False,
+            data_encipherment=False, key_agreement=False, key_cert_sign=True,
+            crl_sign=True, encipher_only=False, decipher_only=False,
+        )
+        root_key = _gen_key()
+        root_cert = _sign_cert(
+            "Budget-Root", root_key, _name("Budget-Root"), root_key,
+            now - datetime.timedelta(days=10), now + datetime.timedelta(days=3650),
+            is_ca=True, key_usage=ca_ku,
+        )
+        p_key = _gen_key()
+        # Create 4 failing same-subject/same-key intermediates (wrong issuer key) + 1 valid intermediate at the end
+        wrong_key = _gen_key()
+        bad_ints = [
+            _sign_cert(
+                "Budget-Parent", p_key, root_cert.subject, wrong_key,
+                now - datetime.timedelta(days=10), now + datetime.timedelta(days=3650),
+                is_ca=True, key_usage=ca_ku,
+            )
+            for _ in range(4)
+        ]
+        good_int = _sign_cert(
+            "Budget-Parent", p_key, root_cert.subject, root_key,
+            now - datetime.timedelta(days=10), now + datetime.timedelta(days=3650),
+            is_ca=True, key_usage=ca_ku,
+        )
+        leaf_ca_key = _gen_key()
+        leaf_ca = _sign_cert(
+            "Budget-Child", leaf_ca_key, good_int.subject, p_key,
+            now - datetime.timedelta(days=10), now + datetime.timedelta(days=365),
+            is_ca=True, key_usage=ca_ku,
+        )
+
+        to_ossl = lambda c: ossl_crypto.load_certificate(ossl_crypto.FILETYPE_PEM, _to_pem(c).encode("utf-8"))
+        root_ossl = to_ossl(root_cert)
+        bad_ossls = [to_ossl(c) for c in bad_ints]
+        good_ossl = to_ossl(good_int)
+        leaf_ca_ossl = to_ossl(leaf_ca)
+
+        test_logger = logging.getLogger("test_budget")
+
+        # 1. Within budget: finds valid alternate path even when preceded by failing same-subject intermediates
+        chain = _verify_ca_against_roots(
+            leaf_ca_ossl, [root_ossl], bad_ossls + [good_ossl],
+            verify_time=now, for_leaf_issuance=True, logger=test_logger,
+        )
+        self.assertEqual(len(chain), 3)
+
+        # 2. Exceeding verification attempt budget fails closed with clear warning
+        with self.assertLogs(test_logger, level="WARNING") as warn_logs:
+            with self.assertRaises(_CAPathBudgetExceededError):
+                _verify_ca_against_roots(
+                    leaf_ca_ossl, [root_ossl], bad_ossls + [good_ossl],
+                    verify_time=now, for_leaf_issuance=True, logger=test_logger,
+                    max_attempts=2,
+                )
+        self.assertTrue(any("budget" in m.lower() or "attempts" in m.lower() for m in warn_logs.output))
+
+        # 3. Exceeding traversal step budget fails closed with clear warning
+        with self.assertLogs(test_logger, level="WARNING") as step_logs:
+            with self.assertRaises(_CAPathBudgetExceededError):
+                _verify_ca_against_roots(
+                    leaf_ca_ossl, [root_ossl], bad_ossls + [good_ossl],
+                    verify_time=now, for_leaf_issuance=True, logger=test_logger,
+                    max_steps=2,
+                )
+        self.assertTrue(any("budget" in m.lower() or "steps" in m.lower() for m in step_logs.output))
+
+        # 4. Early pruning: expired and pathlen=0 intermediates do not waste verification attempts
+        expired_int = _sign_cert(
+            "Budget-Parent", p_key, root_cert.subject, root_key,
+            now - datetime.timedelta(days=30), now - datetime.timedelta(days=1),
+            is_ca=True, key_usage=ca_ku,
+        )
+        pl0_int = (
+            x509.CertificateBuilder()
+            .subject_name(_name("Budget-Parent"))
+            .issuer_name(root_cert.subject)
+            .public_key(p_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(days=10))
+            .not_valid_after(now + datetime.timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(ca_ku, critical=True)
+            .sign(root_key, hashes.SHA256())
+        )
+        pruned_chain = _verify_ca_against_roots(
+            leaf_ca_ossl, [root_ossl], [to_ossl(expired_int), to_ossl(pl0_int), good_ossl],
+            verify_time=now, for_leaf_issuance=True, logger=test_logger,
+            max_attempts=1,
+        )
+        self.assertEqual(len(pruned_chain), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
